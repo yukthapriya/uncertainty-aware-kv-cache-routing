@@ -119,4 +119,8 @@ class RouterMetrics:
         return {f"p{q}": (round(v, 3) if (v := percentile(data, q)) is not None else None) for q in (50, 95, 99)}
 
     def reset(self) -> None:
+        # Requests in flight are still running: keep their count so the
+        # matching decrement does not drive active_requests negative.
+        in_flight = self.active_requests
         self.__init__(bucket_s=self.bucket_s, buckets=self._buckets.maxlen or 120, samples=self._router_latencies.maxlen or 2000)
+        self.active_requests = in_flight

@@ -112,12 +112,29 @@ class BenchmarkManager:
         if self._task:
             await self._task
 
+    async def shutdown(self, timeout_s: float = 10.0) -> None:
+        """Cancel a running benchmark and wait for its cleanup (node restore, DB write)."""
+        if not self._task or self._task.done():
+            return
+        self._cancel.set()
+        try:
+            await asyncio.wait_for(asyncio.shield(self._task), timeout_s)
+        except (asyncio.TimeoutError, Exception):
+            self._task.cancel()
+            try:
+                await self._task
+            except BaseException:
+                pass
+
     async def _run(self, run: dict[str, Any], cfg: BenchmarkConfig) -> None:
         previous_behaviour = None
         try:
             if cfg.failure is not None:
                 state = await self.simulation.node_state(cfg.failure.node_url)
                 previous_behaviour = state.get("behaviour")
+                if previous_behaviour is None:
+                    # Without the current state we could not restore the node afterwards.
+                    raise RuntimeError(f"cannot read current state of {cfg.failure.node_url}; failure condition not applied")
                 patch = (
                     NodeBehaviourPatch(down=True)
                     if cfg.failure.mode == "down"

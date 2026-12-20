@@ -294,6 +294,9 @@ Protections:
 - If `KVROUTE_ADMIN_TOKEN` is set, mutating endpoints need `X-Admin-Token`. The console asks for the token and keeps it in `sessionStorage`. The server never sends a token to the browser.
 - In Docker, the mock nodes' admin ports are not published.
 
+- Cross-site requests are rejected. A browser `POST`/`PUT`/`PATCH`/`DELETE` or WebSocket whose `Origin` is on a different host than the router returns 403. Same host on another port (the Vite dev server, the nginx frontend) and origins listed in `KVROUTE_CORS_ORIGINS` are allowed. Requests without an `Origin` header (curl, services) are not affected. This does **not** protect against DNS rebinding; use `KVROUTE_ADMIN_TOKEN` for that.
+- Read endpoints (`/api/requests`, `/api/overview`, `/ws/events`) are not behind the admin token. They expose stored prompts (up to 4000 chars) and responses to anyone who can reach the router.
+
 **Public deployments:** set `KVROUTE_ADMIN_TOKEN` and `KVROUTE_SIMULATION_ENABLED=false`, and don't publish the mock nodes.
 
 ---
@@ -329,7 +332,7 @@ Against mock nodes the numbers measure **routing behaviour**: distribution, fall
 ## Testing
 
 ```bash
-# Backend: unit, API, WebSocket and real Rust-binary integration (50 tests)
+# Backend: unit, API, WebSocket and real Rust-binary integration (59 tests)
 .venv/bin/python -m pytest -q
 
 # Rust scorer unit tests (4)
@@ -394,6 +397,9 @@ docker-compose.yml    full mock stack;  docker-compose.vllm.yml  optional vLLM o
 - **The vLLM integration has not been run against a live vLLM server** here. It is covered only by unit tests with recorded metric text and mocked completions.
 - `prefix_affinity` is a hash heuristic for stickiness, not a measured prefix-cache hit. The uncertainty estimator is a lexical heuristic, not a model-based confidence.
 - State is per process: metrics and node stats are in memory and reset on restart, and traces and benchmarks are in a local SQLite file. Running several router replicas would need shared state, which is not implemented.
-- There is no streaming generation. `/generate` returns the full response.
+- There is no streaming generation.
+- If the Rust scorer hangs instead of refusing connections, each KV-aware request waits up to `rust_scorer.timeout_s` (2 s) before scoring in Python. There is no circuit breaker.
+- `fallbacks_total` keeps the original meaning: one count per failed forward attempt. `fallback_requests` counts requests where a failed attempt was followed by another candidate, on both the success and failure paths.
+- Live events: the browser resyncs when the router restarts. Events older than the 500-event ring buffer can't be replayed after a long disconnect; the page refreshes its snapshot on reconnect instead. `/generate` returns the full response.
 - The router has no authentication of its own beyond the optional admin token on mutating endpoints. Put it behind your own gateway if you expose it.
 - Benchmarks run inside the router process, so on one machine they compete with it for CPU. Results compare strategies; they don't measure capacity.

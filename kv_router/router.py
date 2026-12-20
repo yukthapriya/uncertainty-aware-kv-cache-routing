@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import logging
 import os
 import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -113,7 +115,7 @@ def create_app(
         try:
             yield
         finally:
-            benchmarks.cancel()
+            await benchmarks.shutdown()
             await engine.stop()
             await registry.stop()
             await client.aclose()
@@ -132,9 +134,31 @@ def create_app(
     if cfg.cors_origins:
         app.add_middleware(CORSMiddleware, allow_origins=cfg.cors_origins, allow_methods=["*"], allow_headers=["*"])
 
+    allowed_origins = set(cfg.cors_origins)
+
+    def cross_site(headers) -> bool:
+        """True when a browser sent this request from a page on another host.
+
+        Hostnames are compared without ports, so the Vite dev server and the
+        nginx frontend (same host, different port) keep working. Origins listed
+        in KVROUTE_CORS_ORIGINS are always allowed.
+        """
+        origin = headers.get("origin")
+        if not origin or origin in allowed_origins:
+            return False
+        host = (headers.get("host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        return (urlsplit(origin).hostname or "").lower() != host
+
     @app.middleware("http")
     async def request_context(request: Request, call_next):
-        rid = request.headers.get("x-request-id") or str(uuid.uuid4())
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and cross_site(request.headers):
+            # Blocks cross-site form/fetch "simple" requests (CSRF) against
+            # /generate, simulation and benchmark endpoints.
+            return JSONResponse(status_code=403, content={"detail": {"message": "cross-origin request rejected"}})
+        # The request id is always server-generated: it is the primary key of the
+        # stored trace, so a client-supplied value must not be able to overwrite one.
+        rid = str(uuid.uuid4())
+        client_rid = (request.headers.get("x-request-id") or "")[:128] or None
         request.state.request_id = rid
         started = time.perf_counter()
         response = await call_next(request)
@@ -143,14 +167,14 @@ def create_app(
             logger.info(
                 "http_request",
                 extra={"fields": {
-                    "request_id": rid, "method": request.method, "path": request.url.path,
+                    "request_id": rid, "client_request_id": client_rid, "method": request.method, "path": request.url.path,
                     "status": response.status_code, "duration_ms": round((time.perf_counter() - started) * 1000, 3),
                 }},
             )
         return response
 
     def require_admin(x_admin_token: str | None = Header(default=None)) -> None:
-        if cfg.admin_token and x_admin_token != cfg.admin_token:
+        if cfg.admin_token and not hmac.compare_digest((x_admin_token or "").encode(), cfg.admin_token.encode()):
             raise HTTPException(status_code=401, detail={"message": "admin token required for this action"})
 
     def node_by_id(node_id: str) -> str:
@@ -189,7 +213,7 @@ def create_app(
         if source not in {"api", "benchmark", "playground", "simulation", "scenario"}:
             source = "api"
         try:
-            return await engine.route(request, source=source, request_id=str(uuid.uuid4()))
+            return await engine.route(request, source=source, request_id=http_request.state.request_id)
         except RoutingFailure as f:
             raise HTTPException(status_code=f.status_code, detail={"message": f.message, "request_id": f.request_id})
 
@@ -502,6 +526,9 @@ def create_app(
     # ================================================================
     @app.websocket("/ws/events")
     async def ws_events(ws: WebSocket, after: int = 0):
+        if cross_site(ws.headers):
+            await ws.close(code=1008)
+            return
         await ws.accept()
         queue = events.subscribe()
         try:

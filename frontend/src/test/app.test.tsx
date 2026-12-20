@@ -205,6 +205,12 @@ describe('live socket', () => {
     await vi.advanceTimersByTimeAsync(1000)
     expect(sockets).toHaveLength(2)
     expect(sockets[1].url).toContain('after=7')
+    // router restarted: its sequence starts again below ours
+    const ws2 = sockets[1]
+    ws2.onopen!()
+    ws2.onmessage!({ data: JSON.stringify({ type: 'hello', seq: 2, ts: 0, data: {} }) })
+    ws2.onmessage!({ data: JSON.stringify({ type: 'after-restart', seq: 3, ts: 0, data: {} }) })
+    expect(got.map((e) => e.type)).toEqual(['hello', 'a', 'c', 'hello', 'after-restart'])
     s.stop()
   })
 })

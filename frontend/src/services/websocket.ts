@@ -73,7 +73,9 @@ export class LiveSocket {
       if (event.type === 'hello') {
         // hello carries a fresh snapshot; always deliver it
         this.opts.onEvent(event)
-        if (!this.lastSeq) this.lastSeq = event.seq
+        // A hello below our last seq means the router restarted and its
+        // sequence began again: resync, or every new event would be dropped.
+        if (!this.lastSeq || event.seq < this.lastSeq) this.lastSeq = event.seq
         return
       }
       if (event.type === 'ping') return

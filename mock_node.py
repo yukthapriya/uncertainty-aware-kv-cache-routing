@@ -12,6 +12,7 @@ Set MOCK_ADMIN_TOKEN to require an `X-Admin-Token` header on them.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import os
 import random
 import socket
@@ -75,7 +76,7 @@ def create_mock_app(
     state = {"behaviour": initial.model_copy(), "inflight": 0, "served": 0, "failed": 0, "started": time.time()}
 
     def check_admin(token: str | None) -> None:
-        if admin_token and token != admin_token:
+        if admin_token and not hmac.compare_digest((token or "").encode(), admin_token.encode()):
             raise HTTPException(status_code=401, detail="invalid admin token")
 
     @app.get("/metrics")

@@ -25,7 +25,23 @@ async def test_generate_preserves_original_contract(stack):
     assert d["routing_strategy"] == "kv_aware"
     assert d["scoring"]["scorer"] == "python"  # Rust disabled in this stack
     assert d["router_metrics"]["requests_total"] == 1
-    assert r.headers["x-request-id"]
+    assert r.headers["x-request-id"] == d["request_id"]
+    assert (await stack.get(f"/api/requests/{d['request_id']}")).status_code == 200
+
+
+async def test_client_request_id_cannot_overwrite_a_trace(stack):
+    first = (await gen(stack)).json()["request_id"]
+    r = await stack.post("/generate", json={"prompt": "other"}, headers={"X-Request-ID": first})
+    assert r.json()["request_id"] != first
+    assert (await stack.get(f"/api/requests/{first}")).json()["prompt"] == "Explain KV-cache routing"
+
+
+async def test_503_carries_header_request_id(stack):
+    for i in (1, 2, 3):
+        await stack.post(f"/api/simulation/nodes/node{i}/inject-failure", json={"failure_rate": 1.0})
+    r = await gen(stack)
+    assert r.status_code == 503
+    assert r.json()["detail"]["request_id"] == r.headers["x-request-id"]
 
 
 async def test_health_and_router_metrics_endpoints(stack):
@@ -254,3 +270,79 @@ def test_websocket_hello_and_live_events(tmp_path):
             while msg["type"] not in ("test.event",):
                 msg = ws.receive_json()
             assert msg["data"] == {"x": 1} and msg["seq"] > hello["seq"] - 1
+
+
+# ---------------- review regressions ----------------
+async def test_cross_site_mutations_are_rejected(stack):
+    r = await stack.post("/api/simulation/nodes/node1/disable", headers={"Origin": "http://evil.example", "Content-Type": "text/plain"})
+    assert r.status_code == 403
+    assert (await stack.get("/api/simulation")).json()["nodes"][0]["behaviour"]["down"] is False
+    # same host on another port (Vite dev server / nginx frontend) is allowed
+    r = await stack.post("/generate", json={"prompt": "hi"}, headers={"Origin": "http://router.test:5173"})
+    assert r.status_code == 200
+    # no Origin (curl, server-to-server) is allowed
+    assert (await stack.post("/generate", json={"prompt": "hi"})).status_code == 200
+
+
+def test_cross_site_websocket_rejected(tmp_path):
+    app, _, _ = build_stack(tmp_path)
+    from starlette.websockets import WebSocketDisconnect
+    with TestClient(app) as tc:
+        with pytest.raises(WebSocketDisconnect):
+            with tc.websocket_connect("/ws/events", headers={"Origin": "http://evil.example"}) as ws:
+                ws.receive_json()
+        with tc.websocket_connect("/ws/events", headers={"Origin": "http://testserver"}) as ws:
+            assert ws.receive_json()["type"] == "hello"
+
+
+async def test_metrics_reset_keeps_in_flight_count(stack):
+    from kv_router.metrics import RouterMetrics
+    m = RouterMetrics()
+    m.active_requests = 2
+    m.requests_total = 5
+    m.reset()
+    assert m.active_requests == 2 and m.requests_total == 0
+
+
+async def test_single_node_failure_is_not_a_fallback(tmp_path):
+    from tests.conftest import NODE_URLS as URLS
+    app, transport, _ = build_stack(tmp_path, extra={"nodes": [{"url": URLS[0], "name": "node1", "backend": "mock"}]})
+    async with httpx.AsyncClient(transport=transport, base_url="http://router.test:8000") as c:
+        await c.post("/api/simulation/nodes/node1/inject-failure", json={"failure_rate": 1.0})
+        r = await gen(c)
+        assert r.status_code == 503
+        trace = (await c.get(f"/api/requests/{r.json()['detail']['request_id']}")).json()
+        assert trace["fallback"] is False
+        assert (await c.get("/api/overview")).json()["router"]["fallback_requests"] == 0
+
+
+async def test_failed_request_that_fell_back_counts_as_fallback_request(stack):
+    for i in (1, 2, 3):
+        await stack.post(f"/api/simulation/nodes/node{i}/inject-failure", json={"failure_rate": 1.0})
+    r = await gen(stack)
+    assert r.status_code == 503
+    assert (await stack.get("/api/overview")).json()["router"]["fallback_requests"] == 1
+
+
+async def test_benchmark_shutdown_restores_node_and_finalises_run(tmp_path):
+    app, transport, mocks = build_stack(tmp_path)
+    mgr = app.state.benchmarks
+    from kv_router.bench_manager import BenchmarkConfig, FailureCondition
+    run = mgr.start(BenchmarkConfig(strategies=["kv_aware"], requests=200, concurrency=1,
+                                    failure=FailureCondition(node_url=NODE_URLS[1], mode="down")))
+    for _ in range(100):
+        await asyncio.sleep(0.02)
+        if (await app.state.simulation.node_state(NODE_URLS[1]))["behaviour"]["down"]:
+            break
+    await mgr.shutdown(timeout_s=10)
+    assert (await app.state.simulation.node_state(NODE_URLS[1]))["behaviour"]["down"] is False
+    assert app.state.store.get_benchmark(run["run_id"])["status"] == "cancelled"
+
+
+def test_store_marks_interrupted_runs_failed(tmp_path):
+    from kv_router.store import Store
+    s = Store(str(tmp_path / "x.db"))
+    s.save_benchmark({"run_id": "r1", "created_ts": 1.0, "status": "running", "backend": "mock", "config": {}, "results": None})
+    s.close()
+    row = Store(str(tmp_path / "x.db")).get_benchmark("r1")
+    assert row["status"] == "failed" and "interrupted" in row["error"]

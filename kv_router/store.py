@@ -52,6 +52,10 @@ class Store:
         if path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(SCHEMA)
+        # A run still marked "running" was interrupted by a previous router exit.
+        self._conn.execute(
+            "UPDATE benchmarks SET status = 'failed', error = 'interrupted: router stopped during the run' WHERE status = 'running'"
+        )
         self._conn.commit()
 
     def close(self) -> None:

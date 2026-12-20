@@ -438,7 +438,10 @@ class RoutingEngine:
 
             trace["tried_nodes"] = tried
             trace["attempts"] = [a.model_dump() for a in attempts]
-            trace["fallback"] = any(not a.ok for a in attempts)
+            # A request "fell back" when a failed attempt was followed by another attempt.
+            trace["fallback"] = any(not a.ok for a in attempts[:-1])
+            if trace["fallback"]:
+                self.metrics.fallback_requests += 1
 
             if selected is None or upstream_response is None:
                 mark("failed", "all candidates failed")
@@ -450,8 +453,6 @@ class RoutingEngine:
             self.metrics.record_selection(selected)
             self.metrics.record_request(uncertainty=uncertainty, router_latency_ms=router_latency_ms, upstream_latency_ms=upstream_latency_ms)
             self.metrics.record_routing(strategy, scoring.scorer, scoring.rust_attempted and scoring.scorer == "python")
-            if trace["fallback"]:
-                self.metrics.fallback_requests += 1
 
             backend_kind = self.registry.specs[selected].backend
             trace.update(
@@ -501,7 +502,7 @@ class RoutingEngine:
                 "selected_node": None,
                 "tried_nodes": tried,
                 "attempts": [a.model_dump() for a in attempts],
-                "fallback": any(not a.ok for a in attempts),
+                "fallback": any(not a.ok for a in attempts[:-1]),
                 "router_latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
                 "upstream_latency_ms": None,
                 "timeline": [t.model_dump() for t in timeline],
