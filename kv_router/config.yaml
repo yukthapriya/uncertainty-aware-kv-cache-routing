@@ -3,9 +3,15 @@ nodes:
   - "http://localhost:8102"
   - "http://localhost:8103"
 
+backend:
+  # Backend used for nodes listed as plain URLs: mock | vllm.
+  # A node can also be a mapping: {url, name, backend, model}.
+  default: mock
+  vllm_model: null
+
 polling:
-  interval_s: 5
-  stale_after_s: 10
+  interval_s: 2
+  stale_after_s: 6
   degrade_duration_s: 15
 
 timeouts:
@@ -17,14 +23,29 @@ scoring:
   beta: 0.25
   gamma: 1.0
   delta: 2.0
+  affinity: 0.5
 
 router:
+  default_strategy: kv_aware
   vllm_generate_path: "/generate"
   max_active_requests: 16
 
 rust_scorer:
   enabled: true
   url: "http://localhost:9000/score"
+  timeout_s: 2.0
+
+simulation:
+  # Failure-injection controls (mock backend only).
+  enabled: true
+
+storage:
+  db_path: kvroute.db
+
+benchmark:
+  router_url: "http://127.0.0.1:8000"
+  max_requests: 500
+  max_concurrency: 32
 
 uncertainty_estimator:
   type: heuristic

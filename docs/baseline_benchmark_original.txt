@@ -1,0 +1,128 @@
+
+=== Running strategy=kv_aware ===
+{"request_index": 0, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.148107, "router_latency_ms": 104.588}
+{"request_index": 1, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.225714, "router_latency_ms": 119.973}
+{"request_index": 2, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.291317, "router_latency_ms": 119.413}
+{"request_index": 3, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.376779, "router_latency_ms": 127.097}
+{"request_index": 4, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.178958, "router_latency_ms": 131.586}
+{"request_index": 5, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.218107, "router_latency_ms": 141.145}
+{"request_index": 6, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.295714, "router_latency_ms": 151.608}
+{"request_index": 7, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.361317, "router_latency_ms": 154.977}
+{"request_index": 8, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.166779, "router_latency_ms": 163.05}
+{"request_index": 9, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.248958, "router_latency_ms": 168.742}
+{"request_index": 10, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.288107, "router_latency_ms": 168.961}
+{"request_index": 11, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.365714, "router_latency_ms": 164.668}
+{"request_index": 12, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.151317, "router_latency_ms": 169.286}
+{"request_index": 13, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.236779, "router_latency_ms": 164.387}
+{"request_index": 14, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.318958, "router_latency_ms": 159.968}
+{"request_index": 15, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.358107, "router_latency_ms": 161.262}
+{"request_index": 16, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.155714, "router_latency_ms": 163.654}
+{"request_index": 17, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.221317, "router_latency_ms": 164.627}
+{"request_index": 18, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.306779, "router_latency_ms": 165.873}
+{"request_index": 19, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.388958, "router_latency_ms": 165.642}
+{"request_index": 20, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.148107, "router_latency_ms": 167.112}
+{"request_index": 21, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.225714, "router_latency_ms": 169.925}
+{"request_index": 22, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.291317, "router_latency_ms": 166.559}
+{"request_index": 23, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.376779, "router_latency_ms": 164.742}
+{"request_index": 24, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.178958, "router_latency_ms": 167.326}
+{"request_index": 25, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.218107, "router_latency_ms": 165.765}
+{"request_index": 26, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.295714, "router_latency_ms": 168.173}
+{"request_index": 27, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.361317, "router_latency_ms": 168.655}
+{"request_index": 28, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.166779, "router_latency_ms": 169.504}
+{"request_index": 29, "strategy": "kv_aware", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.248958, "router_latency_ms": 170.743}
+
+=== Summary strategy=kv_aware ===
+requests_sent: 30
+failures: 0
+fallback_events_seen: 0
+avg_latency_ms: 177.73
+p95_latency_ms: 238.76
+selected_counts:
+  http://localhost:8101: 30
+
+=== Running strategy=least_loaded ===
+{"request_index": 0, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.148107, "router_latency_ms": 172.156}
+{"request_index": 1, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.225714, "router_latency_ms": 173.396}
+{"request_index": 2, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.291317, "router_latency_ms": 172.418}
+{"request_index": 3, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.376779, "router_latency_ms": 172.235}
+{"request_index": 4, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.178958, "router_latency_ms": 170.451}
+{"request_index": 5, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.218107, "router_latency_ms": 170.788}
+{"request_index": 6, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.295714, "router_latency_ms": 169.323}
+{"request_index": 7, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.361317, "router_latency_ms": 170.652}
+{"request_index": 8, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.166779, "router_latency_ms": 169.012}
+{"request_index": 9, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.248958, "router_latency_ms": 169.593}
+{"request_index": 10, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.288107, "router_latency_ms": 169.818}
+{"request_index": 11, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.365714, "router_latency_ms": 169.759}
+{"request_index": 12, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.151317, "router_latency_ms": 168.179}
+{"request_index": 13, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.236779, "router_latency_ms": 167.271}
+{"request_index": 14, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.318958, "router_latency_ms": 167.308}
+{"request_index": 15, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.358107, "router_latency_ms": 167.274}
+{"request_index": 16, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.155714, "router_latency_ms": 168.284}
+{"request_index": 17, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.221317, "router_latency_ms": 166.648}
+{"request_index": 18, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.306779, "router_latency_ms": 164.923}
+{"request_index": 19, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.388958, "router_latency_ms": 165.901}
+{"request_index": 20, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.148107, "router_latency_ms": 165.628}
+{"request_index": 21, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.225714, "router_latency_ms": 164.99}
+{"request_index": 22, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.291317, "router_latency_ms": 163.454}
+{"request_index": 23, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.376779, "router_latency_ms": 162.087}
+{"request_index": 24, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.178958, "router_latency_ms": 160.832}
+{"request_index": 25, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.218107, "router_latency_ms": 160.267}
+{"request_index": 26, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.295714, "router_latency_ms": 160.276}
+{"request_index": 27, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.361317, "router_latency_ms": 159.397}
+{"request_index": 28, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.166779, "router_latency_ms": 159.424}
+{"request_index": 29, "strategy": "least_loaded", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.248958, "router_latency_ms": 157.952}
+
+=== Summary strategy=least_loaded ===
+requests_sent: 30
+failures: 0
+fallback_events_seen: 0
+avg_latency_ms: 149.15
+p95_latency_ms: 222.91
+selected_counts:
+  http://localhost:8103: 30
+
+=== Running strategy=round_robin ===
+{"request_index": 0, "strategy": "round_robin", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.148107, "router_latency_ms": 158.175}
+{"request_index": 1, "strategy": "round_robin", "selected_node": "http://localhost:8102", "tried_nodes": ["http://localhost:8102"], "uncertainty": 0.225714, "router_latency_ms": 157.219}
+{"request_index": 2, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.291317, "router_latency_ms": 157.268}
+{"request_index": 3, "strategy": "round_robin", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.376779, "router_latency_ms": 156.946}
+{"request_index": 4, "strategy": "round_robin", "selected_node": "http://localhost:8102", "tried_nodes": ["http://localhost:8102"], "uncertainty": 0.178958, "router_latency_ms": 157.823}
+{"request_index": 5, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.218107, "router_latency_ms": 158.447}
+{"request_index": 6, "strategy": "round_robin", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.295714, "router_latency_ms": 158.272}
+{"request_index": 7, "strategy": "round_robin", "selected_node": "http://localhost:8102", "tried_nodes": ["http://localhost:8102"], "uncertainty": 0.361317, "router_latency_ms": 157.345}
+{"request_index": 8, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.166779, "router_latency_ms": 156.82}
+{"request_index": 9, "strategy": "round_robin", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.248958, "router_latency_ms": 156.56}
+{"request_index": 10, "strategy": "round_robin", "selected_node": "http://localhost:8102", "tried_nodes": ["http://localhost:8102"], "uncertainty": 0.288107, "router_latency_ms": 156.241}
+{"request_index": 11, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.365714, "router_latency_ms": 156.92}
+{"request_index": 12, "strategy": "round_robin", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.151317, "router_latency_ms": 157.435}
+{"request_index": 13, "strategy": "round_robin", "selected_node": "http://localhost:8102", "tried_nodes": ["http://localhost:8102"], "uncertainty": 0.236779, "router_latency_ms": 157.454}
+{"request_index": 14, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.318958, "router_latency_ms": 158.233}
+{"request_index": 15, "strategy": "round_robin", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.358107, "router_latency_ms": 158.937}
+{"request_index": 16, "strategy": "round_robin", "selected_node": "http://localhost:8102", "tried_nodes": ["http://localhost:8102"], "uncertainty": 0.155714, "router_latency_ms": 159.287}
+{"request_index": 17, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.221317, "router_latency_ms": 158.642}
+{"request_index": 18, "strategy": "round_robin", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.306779, "router_latency_ms": 158.598}
+{"request_index": 19, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8102", "http://localhost:8103"], "uncertainty": 0.388958, "router_latency_ms": 158.114}
+{"request_index": 20, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.148107, "router_latency_ms": 158.779}
+{"request_index": 21, "strategy": "round_robin", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.225714, "router_latency_ms": 157.949}
+{"request_index": 22, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.291317, "router_latency_ms": 157.052}
+{"request_index": 23, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.376779, "router_latency_ms": 157.284}
+{"request_index": 24, "strategy": "round_robin", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.178958, "router_latency_ms": 157.208}
+{"request_index": 25, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.218107, "router_latency_ms": 157.792}
+{"request_index": 26, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.295714, "router_latency_ms": 158.32}
+{"request_index": 27, "strategy": "round_robin", "selected_node": "http://localhost:8101", "tried_nodes": ["http://localhost:8101"], "uncertainty": 0.361317, "router_latency_ms": 158.101}
+{"request_index": 28, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.166779, "router_latency_ms": 158.145}
+{"request_index": 29, "strategy": "round_robin", "selected_node": "http://localhost:8103", "tried_nodes": ["http://localhost:8103"], "uncertainty": 0.248958, "router_latency_ms": 158.467}
+
+=== Summary strategy=round_robin ===
+requests_sent: 30
+failures: 0
+fallback_events_seen: 1
+avg_latency_ms: 163.78
+p95_latency_ms: 219.79
+selected_counts:
+  http://localhost:8101: 10
+  http://localhost:8102: 6
+  http://localhost:8103: 14
+
+=== Router Metrics Snapshot ===
+{"uptime_seconds":18.326,"requests_total":91,"requests_failed":0,"fallbacks_total":1,"selected_per_node":{"http://localhost:8101":41,"http://localhost:8103":44,"http://localhost:8102":6},"avg_uncertainty":0.260843,"avg_router_latency_ms":158.467,"avg_upstream_latency_ms":142.135}

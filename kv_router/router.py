@@ -1,242 +1,558 @@
+"""KVRoute router: FastAPI application.
+
+Original contracts preserved:  POST /generate, GET /health, GET /metrics/router
+Platform API:                  /api/*   (see README "API")
+Live events:                   WS /ws/events
+"""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
+import os
 import time
 import uuid
+from pathlib import Path
+from typing import Any
 
 import httpx
-import yaml
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, model_validator
 
+from kv_router.backends import build_backends
+from kv_router.bench_manager import BenchmarkBusy, BenchmarkConfig, BenchmarkManager
+from kv_router.benchmarking import WORKLOADS
+from kv_router.config import AppConfig, load_config
+from kv_router.engine import RoutingEngine, RoutingFailure
+from kv_router.events import EventBus
 from kv_router.logging_utils import configure_logging
 from kv_router.metrics import RouterMetrics
-from kv_router.models import (
-    GenerateRequest,
-    GenerateResponse,
-    NodeState,
-    RoutingWeights,
-    RustScorerNodeInput,
-    RustScorerRequest,
-    RustScorerResponse,
-)
+from kv_router.models import GenerateRequest, GenerateResponse, RoutingStrategy, RoutingWeights
 from kv_router.node_registry import NodeRegistry
-from kv_router.scoring import (
-    next_round_robin_index,
-    score_kv_aware,
-    score_least_loaded,
-    score_round_robin,
-)
+from kv_router.simulation import BurstRequest, NodeBehaviourPatch, SimulationController, SimulationDisabled
+from kv_router.store import Store
 from kv_router.uncertainty import build_uncertainty_estimator
 
 configure_logging()
-logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logger = logging.getLogger("kv_router")
 
-with open("kv_router/config.yaml", "r", encoding="utf-8") as f:
-    CONFIG = yaml.safe_load(f)
-
-WEIGHTS = RoutingWeights(**CONFIG.get("scoring", {}))
-ROUTER_METRICS = RouterMetrics()
-UNCERTAINTY_ESTIMATOR = build_uncertainty_estimator(CONFIG)
-
-NODE_REGISTRY = NodeRegistry(
-    nodes=CONFIG["nodes"],
-    interval_s=CONFIG["polling"]["interval_s"],
-    stale_after_s=CONFIG["polling"]["stale_after_s"],
-    degrade_duration_s=CONFIG["polling"]["degrade_duration_s"],
-    timeout_s=CONFIG["timeouts"]["metrics_request_timeout_s"],
-)
-
-app = FastAPI(title="Uncertainty-Aware KV Router")
+ROUTING_EVENT_TYPES = {
+    "request.completed", "request.failed", "request.fallback", "node.health_changed", "rust.status_changed",
+    "simulation.node_updated", "simulation.reset", "simulation.burst_completed", "benchmark.started",
+    "benchmark.completed", "config.updated",
+}
 
 
-@app.on_event("startup")
-async def startup() -> None:
-    await NODE_REGISTRY.start()
+class ConfigPatch(BaseModel):
+    default_strategy: RoutingStrategy | None = None
+    rust_enabled: bool | None = None
+    weights: RoutingWeights | None = None
+    polling_interval_s: float | None = Field(default=None, ge=0.5, le=60)
+    stale_after_s: float | None = Field(default=None, ge=1, le=600)
+    degrade_duration_s: float | None = Field(default=None, ge=0, le=600)
+    forward_timeout_s: float | None = Field(default=None, ge=0.5, le=300)
+    max_active_requests: int | None = Field(default=None, ge=1, le=100_000)
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.polling_interval_s is not None and self.stale_after_s is not None:
+            if self.stale_after_s <= self.polling_interval_s:
+                raise ValueError("stale_after_s must be greater than polling_interval_s")
+        return self
 
 
-@app.on_event("shutdown")
-async def shutdown() -> None:
-    await NODE_REGISTRY.stop()
+class InjectFailure(BaseModel):
+    failure_rate: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
-async def compute_ranked_scores(request: GenerateRequest, states: list[NodeState]):
-    uncertainty = UNCERTAINTY_ESTIMATOR.estimate(request.prompt, request.temperature)
+class ResetBody(BaseModel):
+    clear_metrics: bool = False
 
-    if request.routing_strategy == "least_loaded":
-        ranked = [
-            score_least_loaded(
-                node=state,
-                max_active_requests=CONFIG["router"]["max_active_requests"],
-                uncertainty=uncertainty,
-            )
-            for state in states
-        ]
-        ranked.sort(key=lambda s: s.score, reverse=True)
-        return ranked, uncertainty
 
-    if request.routing_strategy == "round_robin":
-        chosen_index = next_round_robin_index(len(states))
-        rotated_states = states[chosen_index:] + states[:chosen_index]
+def create_app(
+    config: AppConfig | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    start_background: bool = True,
+) -> FastAPI:
+    cfg = config or load_config()
+    raw = cfg.raw
 
-        ranked = []
-        for i, state in enumerate(rotated_states):
-            breakdown = score_round_robin(
-                node=state,
-                ordered_nodes=rotated_states,
-                chosen_index=0,
-                uncertainty=uncertainty,
-            )
-            breakdown.score = float(len(rotated_states) - i)
-            ranked.append(breakdown)
+    events = EventBus()
+    metrics = RouterMetrics()
+    store = Store(cfg.db_path)
+    backends = build_backends(raw["router"]["vllm_generate_path"])
+    estimator = build_uncertainty_estimator(raw)
+    client = httpx.AsyncClient(transport=transport, limits=httpx.Limits(max_connections=200, max_keepalive_connections=50))
 
-        return ranked, uncertainty
+    registry = NodeRegistry(
+        nodes=cfg.nodes,
+        interval_s=raw["polling"]["interval_s"],
+        stale_after_s=raw["polling"]["stale_after_s"],
+        degrade_duration_s=raw["polling"]["degrade_duration_s"],
+        timeout_s=raw["timeouts"]["metrics_request_timeout_s"],
+        backends=backends,
+        client=client,
+        on_event=events.publish,
+    )
+    engine = RoutingEngine(cfg, registry, metrics, events, store, estimator, backends, client)
+    simulation = SimulationController(registry, engine, events, client, cfg.simulation_enabled, os.getenv("MOCK_ADMIN_TOKEN"))
+    benchmarks = BenchmarkManager(
+        store, events, cfg.self_url, cfg.backend_mode, simulation, raw.get("benchmark", {}), transport=transport
+    )
 
-    rust_cfg = CONFIG.get("rust_scorer", {})
-    rust_enabled = rust_cfg.get("enabled", False)
-    rust_url = rust_cfg.get("url")
-
-    if rust_enabled and rust_url:
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if start_background:
+            await registry.start()
+            await engine.start()
+        logger.info("KVRoute router started", extra={"fields": {"nodes": [n.url for n in cfg.nodes], "backend": cfg.backend_mode}})
         try:
-            rust_nodes = []
-            for state in states:
-                if state.metrics is None:
-                    rust_nodes.append(
-                        RustScorerNodeInput(
-                            node_url=state.url,
-                            kv_used_mb=0,
-                            kv_capacity_mb=1,
-                            active_requests=9999,
-                            healthy=state.healthy,
-                            stale=state.stale,
-                        )
-                    )
-                else:
-                    rust_nodes.append(
-                        RustScorerNodeInput(
-                            node_url=state.url,
-                            kv_used_mb=state.metrics.kv_used_mb,
-                            kv_capacity_mb=state.metrics.kv_capacity_mb,
-                            active_requests=state.metrics.active_requests,
-                            healthy=state.healthy,
-                            stale=state.stale,
-                        )
-                    )
+            yield
+        finally:
+            benchmarks.cancel()
+            await engine.stop()
+            await registry.stop()
+            await client.aclose()
+            store.close()
 
-            rust_payload = RustScorerRequest(
-                uncertainty=uncertainty,
-                max_active_requests=CONFIG["router"]["max_active_requests"],
-                weights=WEIGHTS,
-                nodes=rust_nodes,
+    app = FastAPI(title="KVRoute — Uncertainty-Aware Inference Router", version="2.0.0", lifespan=lifespan)
+    app.state.config = cfg
+    app.state.engine = engine
+    app.state.registry = registry
+    app.state.metrics = metrics
+    app.state.events = events
+    app.state.store = store
+    app.state.simulation = simulation
+    app.state.benchmarks = benchmarks
+
+    if cfg.cors_origins:
+        app.add_middleware(CORSMiddleware, allow_origins=cfg.cors_origins, allow_methods=["*"], allow_headers=["*"])
+
+    @app.middleware("http")
+    async def request_context(request: Request, call_next):
+        rid = request.headers.get("x-request-id") or str(uuid.uuid4())
+        request.state.request_id = rid
+        started = time.perf_counter()
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = rid
+        if not request.url.path.startswith("/assets"):
+            logger.info(
+                "http_request",
+                extra={"fields": {
+                    "request_id": rid, "method": request.method, "path": request.url.path,
+                    "status": response.status_code, "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                }},
             )
+        return response
 
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                response = await client.post(rust_url, json=rust_payload.model_dump())
-                response.raise_for_status()
-                rust_response = RustScorerResponse(**response.json())
-                return rust_response.ranked_nodes, uncertainty
+    def require_admin(x_admin_token: str | None = Header(default=None)) -> None:
+        if cfg.admin_token and x_admin_token != cfg.admin_token:
+            raise HTTPException(status_code=401, detail={"message": "admin token required for this action"})
 
-        except Exception as exc:
-            logger.warning("Rust scorer unavailable, falling back to Python scoring: %s", exc)
+    def node_by_id(node_id: str) -> str:
+        for url, spec in registry.specs.items():
+            if node_id in (spec.name, url):
+                return url
+        raise HTTPException(status_code=404, detail={"message": f"unknown node {node_id!r}"})
 
-    ranked = [
-        score_kv_aware(
-            node=state,
-            uncertainty=uncertainty,
-            weights=WEIGHTS,
-            max_active_requests=CONFIG["router"]["max_active_requests"],
-            prompt=request.prompt,
-            session_id=request.session_id,
+    def max_active() -> int:
+        return int(raw["router"]["max_active_requests"])
+
+    # ================================================================
+    # Original endpoints (contracts preserved)
+    # ================================================================
+    @app.get("/health")
+    async def health():
+        states = registry.get_states()
+        return {
+            "status": "ok",
+            "node_count": len(states),
+            "healthy_node_count": sum(1 for s in states if s.healthy),
+            "weights": engine.weights.model_dump(),
+            "rust_scorer": raw.get("rust_scorer", {}),
+            "router_metrics": metrics.snapshot().model_dump(),
+            "last_known_metrics": [s.model_dump() for s in states],
+            "backend_mode": cfg.backend_mode,
+        }
+
+    @app.get("/metrics/router")
+    async def router_metrics():
+        return metrics.snapshot().model_dump()
+
+    @app.post("/generate", response_model=GenerateResponse)
+    async def generate(request: GenerateRequest, http_request: Request):
+        source = http_request.headers.get("x-kvroute-source", "api")
+        if source not in {"api", "benchmark", "playground", "simulation", "scenario"}:
+            source = "api"
+        try:
+            return await engine.route(request, source=source, request_id=str(uuid.uuid4()))
+        except RoutingFailure as f:
+            raise HTTPException(status_code=f.status_code, detail={"message": f.message, "request_id": f.request_id})
+
+    # ================================================================
+    # Observability
+    # ================================================================
+    def overview_payload() -> dict[str, Any]:
+        nodes = registry.describe_all(max_active())
+        snap = metrics.snapshot()
+        by_status: dict[str, int] = {}
+        for n in nodes:
+            by_status[n["status"]] = by_status.get(n["status"], 0) + 1
+        utils = [n["kv_utilization"] for n in nodes if n["kv_utilization"] is not None and n["status"] == "healthy"]
+        attempted = snap.requests_total + snap.requests_failed
+        return {
+            "generated_ts": time.time(),
+            "backend_mode": cfg.backend_mode,
+            "simulation_enabled": simulation.enabled,
+            "default_strategy": raw["router"]["default_strategy"],
+            "router": {
+                **snap.model_dump(),
+                "requests_attempted": attempted,
+                "requests_succeeded": snap.requests_total,
+                "success_rate": (snap.requests_total / attempted) if attempted else None,
+                "active_requests": metrics.active_requests,
+                "fallback_requests": metrics.fallback_requests,
+                "latency_percentiles": metrics.latency_percentiles(),
+            },
+            "strategy_distribution": dict(metrics.per_strategy),
+            "scorer_distribution": dict(metrics.per_scorer),
+            "rust_fallbacks": metrics.rust_fallbacks,
+            "rust": engine.rust.as_dict(engine.rust_enabled, engine.rust_url),
+            "cluster": {
+                "total": len(nodes),
+                "healthy": by_status.get("healthy", 0),
+                "unhealthy": len(nodes) - by_status.get("healthy", 0),
+                "by_status": by_status,
+                "mean_kv_utilization": (sum(utils) / len(utils)) if utils else None,
+                "last_poll_ts": registry.last_poll_ts,
+            },
+            "nodes": nodes,
+            "timeseries": metrics.timeseries(),
+            "recent_events": events.recent(limit=40, types=ROUTING_EVENT_TYPES),
+            "ws_clients": events.subscriber_count,
+            "last_event_seq": events.last_seq,
+        }
+
+    @app.get("/api/overview")
+    async def overview():
+        return overview_payload()
+
+    @app.get("/api/events")
+    async def recent_events(after: int = Query(0, ge=0), limit: int = Query(200, ge=1, le=500)):
+        return {"events": events.recent(after_seq=after, limit=limit), "last_seq": events.last_seq}
+
+    # ----- nodes ------------------------------------------------------
+    @app.get("/api/nodes")
+    async def list_nodes():
+        return {"nodes": registry.describe_all(max_active()), "last_poll_ts": registry.last_poll_ts}
+
+    @app.get("/api/nodes/{node_id}")
+    async def node_detail(node_id: str):
+        url = node_by_id(node_id)
+        registry.get_states()
+        spec = registry.specs[url]
+        detail = registry.describe(url, max_active())
+        detail["config"] = {
+            "url": url, "name": spec.name, "backend": spec.backend, "model": spec.model,
+            "poll_interval_s": registry.interval_s, "stale_after_s": registry.stale_after_s,
+            "degrade_duration_s": registry.degrade_duration_s,
+        }
+        detail["kv_history"] = list(registry.history[url])
+        detail["recent_requests"] = store.node_request_history(url, limit=25)
+        if simulation.enabled and spec.backend == "mock":
+            detail["simulation"] = await simulation.node_state(url)
+        return detail
+
+    @app.get("/api/nodes/{node_id}/health")
+    async def node_health(node_id: str, refresh: bool = False):
+        url = node_by_id(node_id)
+        if refresh:
+            await registry.refresh_all()
+        d = registry.describe(url, max_active())
+        return {k: d[k] for k in ("url", "name", "status", "status_since", "healthy", "stale", "last_error", "last_updated_ts", "degraded_until")}
+
+    @app.get("/api/nodes/{node_id}/metrics")
+    async def node_metrics(node_id: str):
+        url = node_by_id(node_id)
+        d = registry.describe(url, max_active())
+        return {"url": url, "metrics": d["metrics"], "kv_utilization": d["kv_utilization"], "history": list(registry.history[url])}
+
+    # ----- routing ----------------------------------------------------
+    @app.post("/api/routing/preview")
+    async def routing_preview(request: GenerateRequest):
+        return await engine.preview(request)
+
+    @app.get("/api/routing/decisions")
+    async def routing_decisions(limit: int = Query(20, ge=1, le=100), strategy: RoutingStrategy | None = None):
+        items, _ = store.list_requests(limit=limit, strategy=strategy)
+        out = []
+        for it in items:
+            t = store.get_request(it["request_id"]) or {}
+            out.append({**it, "routing_scores": t.get("routing_scores", []), "scoring": t.get("scoring"),
+                        "attempts": t.get("attempts", []), "explanation": t.get("explanation", []),
+                        "round_robin_index": t.get("round_robin_index"), "weights": t.get("weights")})
+        return {"decisions": out}
+
+    # ----- request history --------------------------------------------
+    @app.get("/api/requests")
+    async def list_requests(
+        limit: int = Query(50, ge=1, le=500),
+        offset: int = Query(0, ge=0),
+        strategy: RoutingStrategy | None = None,
+        node: str | None = None,
+        status: str | None = Query(None, pattern="^(success|failed)$"),
+        source: str | None = None,
+        since: float | None = Query(None, description="unix timestamp"),
+        q: str | None = Query(None, max_length=200),
+    ):
+        node_url = node_by_id(node) if node else None
+        items, total = store.list_requests(
+            limit=limit, offset=offset, strategy=strategy, node=node_url, status=status, source=source, since_ts=since, search=q
         )
-        for state in states
-    ]
-    ranked.sort(key=lambda s: s.score, reverse=True)
-    return ranked, uncertainty
+        return {"items": items, "total": total, "limit": limit, "offset": offset}
 
+    @app.get("/api/requests/{request_id}")
+    async def request_detail(request_id: str):
+        trace = store.get_request(request_id)
+        if trace is None:
+            raise HTTPException(status_code=404, detail={"message": "request not found"})
+        return trace
 
-@app.get("/health")
-async def health():
-    states = NODE_REGISTRY.get_states()
-    return {
-        "status": "ok",
-        "node_count": len(states),
-        "healthy_node_count": sum(1 for s in states if s.healthy),
-        "weights": WEIGHTS.model_dump(),
-        "rust_scorer": CONFIG.get("rust_scorer", {}),
-        "router_metrics": ROUTER_METRICS.snapshot().model_dump(),
-        "last_known_metrics": [s.model_dump() for s in states],
-    }
+    @app.delete("/api/requests", dependencies=[Depends(require_admin)])
+    async def clear_requests():
+        store.clear_requests()
+        return {"cleared": True}
 
+    # ----- Rust scorer -------------------------------------------------
+    @app.get("/api/rust/health")
+    async def rust_health():
+        return await engine.check_rust_health()
 
-@app.get("/metrics/router")
-async def router_metrics():
-    return ROUTER_METRICS.snapshot().model_dump()
+    # ================================================================
+    # Failure simulation (mock only)
+    # ================================================================
+    async def sim_call(coro):
+        try:
+            return await coro
+        except SimulationDisabled as exc:
+            raise HTTPException(status_code=403, detail={"message": str(exc)})
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail={"message": f"unknown node {exc}"})
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail={"message": f"mock node admin API unreachable: {exc}"})
 
+    @app.get("/api/simulation")
+    async def simulation_state():
+        if not simulation.enabled:
+            return {"enabled": False, "backend_mode": cfg.backend_mode, "nodes": []}
+        return {"enabled": True, "backend_mode": cfg.backend_mode, "nodes": await simulation.all_states()}
 
-@app.post("/generate", response_model=GenerateResponse)
-async def generate(request: GenerateRequest):
-    request_id = str(uuid.uuid4())
-    started = time.perf_counter()
-    states = NODE_REGISTRY.get_states()
+    @app.patch("/api/simulation/nodes/{node_id}", dependencies=[Depends(require_admin)])
+    async def simulation_patch(node_id: str, patch: NodeBehaviourPatch):
+        return await sim_call(simulation.patch_node(node_by_id(node_id), patch))
 
-    if not any(s.healthy for s in states):
-        raise HTTPException(
-            status_code=503,
-            detail={"message": "No healthy nodes available for routing", "request_id": request_id},
+    @app.post("/api/simulation/nodes/{node_id}/disable", dependencies=[Depends(require_admin)])
+    async def simulation_disable(node_id: str, refresh: bool = True):
+        return await sim_call(simulation.patch_node(node_by_id(node_id), NodeBehaviourPatch(down=True, refresh=refresh)))
+
+    @app.post("/api/simulation/nodes/{node_id}/restore", dependencies=[Depends(require_admin)])
+    async def simulation_restore(node_id: str):
+        return await sim_call(
+            simulation.patch_node(node_by_id(node_id), NodeBehaviourPatch(down=False, failure_rate=0.0))
         )
 
-    ranked_scores, uncertainty = await compute_ranked_scores(request, states)
-    state_by_url = {s.url: s for s in states}
+    @app.post("/api/simulation/nodes/{node_id}/inject-failure", dependencies=[Depends(require_admin)])
+    async def simulation_inject(node_id: str, body: InjectFailure):
+        return await sim_call(simulation.patch_node(node_by_id(node_id), NodeBehaviourPatch(failure_rate=body.failure_rate)))
 
-    tried_nodes: list[str] = []
-    upstream_latency_ms = 0.0
-    upstream_response = None
-    selected_node = None
+    @app.post("/api/simulation/reset", dependencies=[Depends(require_admin)])
+    async def simulation_reset(body: ResetBody | None = None):
+        return await sim_call(simulation.reset(clear_metrics=bool(body and body.clear_metrics)))
 
-    async with httpx.AsyncClient(timeout=CONFIG["timeouts"]["forward_request_timeout_s"]) as client:
-        for breakdown in ranked_scores:
-            candidate = state_by_url[breakdown.node_url]
-            if not candidate.healthy:
-                continue
+    @app.post("/api/simulation/burst", dependencies=[Depends(require_admin)])
+    async def simulation_burst(body: BurstRequest):
+        return await sim_call(simulation.burst(body))
 
-            tried_nodes.append(candidate.url)
-            try:
-                upstream_started = time.perf_counter()
-                response = await client.post(
-                    f"{candidate.url}{CONFIG['router']['vllm_generate_path']}",
-                    json=request.model_dump(),
-                )
-                response.raise_for_status()
-                upstream_latency_ms = (time.perf_counter() - upstream_started) * 1000.0
-                upstream_response = response.json()
-                selected_node = candidate.url
-                break
-            except Exception as exc:
-                logger.warning("Forwarding failed for node %s: %s", candidate.url, exc)
-                NODE_REGISTRY.mark_degraded(candidate.url)
-                ROUTER_METRICS.record_fallback()
+    # ================================================================
+    # Benchmarks
+    # ================================================================
+    @app.get("/api/benchmarks/workloads")
+    async def benchmark_workloads():
+        return {
+            "workloads": [{"id": k, "label": v["label"], "description": v["description"], "prompt_count": len(v["prompts"]),
+                           "sessions": v["sessions"]} for k, v in WORKLOADS.items()],
+            "limits": {"max_requests": benchmarks.max_requests, "max_concurrency": benchmarks.max_concurrency},
+            "backend": cfg.backend_mode,
+            "failure_injection_available": simulation.enabled,
+        }
 
-    if selected_node is None or upstream_response is None:
-        ROUTER_METRICS.record_failed_request()
-        raise HTTPException(
-            status_code=503,
-            detail={"message": "All candidate nodes failed during forwarding", "request_id": request_id},
-        )
+    @app.post("/api/benchmarks", status_code=202, dependencies=[Depends(require_admin)])
+    async def start_benchmark(body: BenchmarkConfig):
+        try:
+            run = benchmarks.start(body)
+        except BenchmarkBusy as exc:
+            raise HTTPException(status_code=409, detail={"message": str(exc)})
+        except SimulationDisabled as exc:
+            raise HTTPException(status_code=403, detail={"message": str(exc)})
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail={"message": f"unknown node {exc}"})
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail={"message": str(exc)})
+        return run
 
-    router_latency_ms = (time.perf_counter() - started) * 1000.0
-    ROUTER_METRICS.record_selection(selected_node)
-    ROUTER_METRICS.record_request(
-        uncertainty=uncertainty,
-        router_latency_ms=router_latency_ms,
-        upstream_latency_ms=upstream_latency_ms,
-    )
+    @app.get("/api/benchmarks")
+    async def list_benchmarks(limit: int = Query(30, ge=1, le=200)):
+        return {"runs": store.list_benchmarks(limit), "current": benchmarks.current}
 
-    return GenerateResponse(
-        request_id=request_id,
-        selected_node=selected_node,
-        tried_nodes=tried_nodes,
-        uncertainty=uncertainty,
-        routing_scores=ranked_scores,
-        router_metrics=ROUTER_METRICS.snapshot(),
-        upstream_response=upstream_response,
-    )
+    @app.get("/api/benchmarks/current")
+    async def current_benchmark():
+        return {"current": benchmarks.current}
+
+    @app.post("/api/benchmarks/cancel", dependencies=[Depends(require_admin)])
+    async def cancel_benchmark():
+        return {"cancelled": benchmarks.cancel()}
+
+    @app.get("/api/benchmarks/{run_id}")
+    async def get_benchmark(run_id: str):
+        run = store.get_benchmark(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail={"message": "benchmark run not found"})
+        return run
+
+    # ================================================================
+    # Configuration
+    # ================================================================
+    def config_payload() -> dict[str, Any]:
+        rust = raw["rust_scorer"]
+        return {
+            "backend_mode": cfg.backend_mode,
+            "simulation_enabled": simulation.enabled,
+            "admin_token_required": bool(cfg.admin_token),
+            "router": {
+                "default_strategy": raw["router"]["default_strategy"],
+                "max_active_requests": raw["router"]["max_active_requests"],
+                "generate_path": raw["router"]["vllm_generate_path"],
+            },
+            "weights": engine.weights.model_dump(),
+            "polling": {
+                "interval_s": registry.interval_s,
+                "stale_after_s": registry.stale_after_s,
+                "degrade_duration_s": registry.degrade_duration_s,
+                "metrics_timeout_s": registry.timeout_s,
+            },
+            "timeouts": {
+                "forward_request_timeout_s": raw["timeouts"]["forward_request_timeout_s"],
+                "rust_scorer_timeout_s": rust.get("timeout_s"),
+            },
+            "rust_scorer": engine.rust.as_dict(engine.rust_enabled, rust.get("url")),
+            "uncertainty_estimator": raw.get("uncertainty_estimator", {}),
+            "nodes": [{"name": s.name, "url": s.url, "backend": s.backend, "model": s.model} for s in cfg.nodes],
+            "storage": {"engine": "sqlite", "path": os.path.basename(cfg.db_path)},
+            "benchmark": {"router_url": cfg.self_url, **{k: v for k, v in raw.get("benchmark", {}).items() if k != "router_url"}},
+            "websocket": {"path": "/ws/events", "clients": events.subscriber_count},
+        }
+
+    @app.get("/api/config")
+    async def get_config():
+        return config_payload()
+
+    @app.patch("/api/config", dependencies=[Depends(require_admin)])
+    async def patch_config(patch: ConfigPatch):
+        interval = patch.polling_interval_s if patch.polling_interval_s is not None else registry.interval_s
+        stale = patch.stale_after_s if patch.stale_after_s is not None else registry.stale_after_s
+        if stale <= interval:
+            raise HTTPException(status_code=422, detail={"message": "stale_after_s must be greater than polling_interval_s"})
+        changed: dict[str, Any] = {}
+        if patch.default_strategy is not None:
+            raw["router"]["default_strategy"] = patch.default_strategy
+            changed["default_strategy"] = patch.default_strategy
+        if patch.rust_enabled is not None:
+            raw["rust_scorer"]["enabled"] = patch.rust_enabled
+            changed["rust_enabled"] = patch.rust_enabled
+        if patch.weights is not None:
+            engine.weights = patch.weights
+            raw["scoring"] = patch.weights.model_dump()
+            changed["weights"] = patch.weights.model_dump()
+        if patch.polling_interval_s is not None:
+            registry.interval_s = raw["polling"]["interval_s"] = patch.polling_interval_s
+            changed["polling_interval_s"] = patch.polling_interval_s
+        if patch.stale_after_s is not None:
+            registry.stale_after_s = raw["polling"]["stale_after_s"] = patch.stale_after_s
+            changed["stale_after_s"] = patch.stale_after_s
+        if patch.degrade_duration_s is not None:
+            registry.degrade_duration_s = raw["polling"]["degrade_duration_s"] = patch.degrade_duration_s
+            changed["degrade_duration_s"] = patch.degrade_duration_s
+        if patch.forward_timeout_s is not None:
+            raw["timeouts"]["forward_request_timeout_s"] = patch.forward_timeout_s
+            changed["forward_timeout_s"] = patch.forward_timeout_s
+        if patch.max_active_requests is not None:
+            raw["router"]["max_active_requests"] = patch.max_active_requests
+            changed["max_active_requests"] = patch.max_active_requests
+        if "rust_enabled" in changed:
+            await engine.check_rust_health()
+        events.publish("config.updated", {"changed": changed})
+        return config_payload()
+
+    # ================================================================
+    # WebSocket
+    # ================================================================
+    @app.websocket("/ws/events")
+    async def ws_events(ws: WebSocket, after: int = 0):
+        await ws.accept()
+        queue = events.subscribe()
+        try:
+            await ws.send_json({"type": "hello", "seq": events.last_seq, "ts": time.time(), "data": overview_payload()})
+            if after:
+                for e in events.recent(after_seq=after, limit=500):
+                    await ws.send_json(e)
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    await ws.send_json(event)
+                except asyncio.TimeoutError:
+                    if not events.is_subscribed(queue):
+                        await ws.close(code=1013)  # dropped as slow consumer; client resyncs
+                        return
+                    await ws.send_json({"type": "ping", "seq": events.last_seq, "ts": time.time(), "data": {}})
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            logger.debug("websocket closed", exc_info=True)
+        finally:
+            events.unsubscribe(queue)
+
+    # ================================================================
+    # Error shape for validation errors on /api
+    # ================================================================
+    @app.exception_handler(HTTPException)
+    async def http_exc(request: Request, exc: HTTPException):
+        detail = exc.detail
+        if isinstance(detail, dict):
+            detail = {**detail, "request_id": detail.get("request_id") or getattr(request.state, "request_id", None)}
+        return JSONResponse(status_code=exc.status_code, content={"detail": detail}, headers=exc.headers)
+
+    # ================================================================
+    # Optional: serve the built frontend from the same origin
+    # ================================================================
+    dist = Path(os.getenv("KVROUTE_FRONTEND_DIST", Path(__file__).resolve().parent.parent / "frontend" / "dist"))
+    if os.getenv("KVROUTE_SERVE_FRONTEND", "true").lower() == "true" and (dist / "index.html").exists():
+        app.mount("/assets", StaticFiles(directory=dist / "assets"), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def spa(full_path: str):
+            if full_path.startswith(("api/", "ws/")):
+                raise HTTPException(status_code=404, detail={"message": "not found"})
+            candidate = dist / full_path
+            if full_path and candidate.is_file() and dist in candidate.resolve().parents:
+                return FileResponse(candidate)
+            return FileResponse(dist / "index.html")
+
+    return app
+
+
+# Module-level app for `uvicorn kv_router.router:app` (unchanged entrypoint).
+app = create_app() if os.getenv("KVROUTE_NO_AUTO_APP") != "1" else None  # type: ignore[assignment]
