@@ -1,416 +1,399 @@
-# Uncertainty-Aware KV-Cache Routing for vLLM
+# KVRoute
 
-A prototype distributed router for LLM inference that selects among multiple vLLM-style nodes using:
-- KV-cache awareness
-- live node load metrics
-- uncertainty-aware request scoring
-- fallback on node failure
-- optional Rust-backed scoring for the KV-aware path
+**Uncertainty-Aware Inference Infrastructure**
 
-This project is designed as a systems prototype that separates:
-- **control plane in Python**: health polling, request forwarding, fallback, observability
-- **scoring path in Rust**: low-overhead candidate ranking for KV-aware routing
+KVRoute is a router for LLM inference clusters. It picks an inference node for each request from live KV-cache usage, node load, session affinity and an estimate of how uncertain the request is. If the chosen node fails, it falls back to the next one. Scoring can run in a Rust service, and the router falls back to Python automatically when Rust is unavailable. A web console shows every routing decision as it happens.
+
+![System overview](docs/screenshots/01-overview.png)
+
+> **Mock vs. real inference.** By default the stack runs **mock inference nodes**. They report synthetic KV/load metrics and return a templated text after a simulated 50–200 ms delay. No language model runs. The routing, health polling, fallback, latency and benchmark numbers are real measurements of this system on your machine. The UI labels mock output and mock benchmarks as such. To route to real models, see [vLLM backend](#vllm-backend).
 
 ---
 
-## Features
+## Contents
 
-- **Multiple routing strategies**
-  - `kv_aware`
-  - `least_loaded`
-  - `round_robin`
+- [Quick start](#quick-start)
+- [Architecture](#architecture)
+- [The console](#the-console)
+- [Routing strategies and scoring](#routing-strategies-and-scoring)
+- [Python / Rust scoring](#python--rust-scoring)
+- [API](#api)
+- [Configuration](#configuration)
+- [vLLM backend](#vllm-backend)
+- [Failure simulation and safety](#failure-simulation-and-safety)
+- [Benchmarks](#benchmarks)
+- [Testing](#testing)
+- [Repository layout](#repository-layout)
+- [Limitations](#limitations)
 
-- **Live node polling**
-  - KV usage
-  - KV capacity
-  - active requests
-  - healthy/stale state tracking
+---
 
-- **Fallback routing**
-  - If the top-ranked node fails, the router retries the next candidate
+## Quick start
 
-- **Router metrics**
-  - total requests
-  - failed requests
-  - fallback count
-  - per-node selection counts
-  - average uncertainty
-  - average router latency
-  - average upstream latency
+### Docker (everything)
 
-- **Rust scorer integration**
-  - Python router can delegate KV-aware score computation to a Rust service
+```bash
+docker compose up --build
+```
+
+| Service | URL |
+|---|---|
+| Console (nginx → router) | http://localhost:8080 |
+| Router API | http://localhost:8000 |
+
+The stack has six services: `frontend`, `router`, `rust-scorer`, and `mock-node-1/2/3`. Each one has a healthcheck, and the router starts only after the nodes and the scorer are healthy. You can change the published ports with `KVROUTE_UI_PORT` and `KVROUTE_API_PORT`. The mock nodes, which carry the failure-injection admin API, are reachable only on the internal compose network.
+
+### Local (no Docker)
+
+Requirements: Python 3.11+, Rust (stable), Node 20+.
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+(cd rust_scorer && cargo build --release)
+(cd frontend && npm ci && npm run build)
+
+scripts/run_local.sh        # 3 mock nodes :8101-8103, Rust scorer :9000, router :8000
+open http://localhost:8000  # the router serves the built console
+scripts/stop_local.sh
+```
+
+When `frontend/dist` exists, the router serves it and returns `index.html` for client-side routes. For frontend development with hot reload, run `cd frontend && npm run dev` and open http://localhost:5173. Vite proxies `/api`, `/generate`, `/health`, `/metrics` and `/ws` to `KVROUTE_API`, which defaults to `http://localhost:8000`.
 
 ---
 
 ## Architecture
 
-### Components
+```
+            browser ── HTTP + WebSocket (/ws/events)
+               │
+   ┌───────────▼─────────────────────────────────────────────┐
+   │ router (FastAPI, kv_router/)                            │
+   │  NodeRegistry ── polls /metrics every 2 s ─────────────┐ │
+   │  RoutingEngine ── estimate uncertainty → score → forward│ │
+   │     │   └─ fallback to next candidate on failure       │ │
+   │     ├─ POST /score ──► rust-scorer (actix-web)         │ │
+   │     │   (Python scoring if disabled/unreachable)       │ │
+   │  EventBus (seq-numbered) ─► WebSocket clients          │ │
+   │  SQLite: request traces, benchmark runs                │ │
+   │  BenchmarkManager / SimulationController               │ │
+   └──────────────┬────────────────────────────────────────┬┘
+                  │ /generate (mock) or /v1/completions (vLLM)
+        ┌─────────▼────────┐ ┌──────────────┐ ┌────────────▼─┐
+        │ node1            │ │ node2        │ │ node3        │
+        └──────────────────┘ └──────────────┘ └──────────────┘
+```
 
-1. **Mock inference nodes**
-   - Simulate vLLM-style inference servers
-   - Expose `/metrics`
-   - Accept `/generate`
+**Request path.** The path for `POST /generate` is:
 
-2. **Python router**
-   - Polls node metrics
-   - Computes uncertainty
-   - Selects/ranks candidates
-   - Forwards requests
-   - Handles fallback and metrics
+1. Read node states.
+2. Estimate uncertainty from the prompt length, temperature and token rarity heuristics.
+3. Rank the healthy candidates with the requested strategy. KV-aware ranking runs in Rust when it is enabled.
+4. Forward the request to rank 1.
+5. If that fails (connection error, timeout or HTTP error), mark the node *degraded* for 15 s and try the next candidate.
+6. Return the upstream response along with the scores, scorer, attempts, timeline and explanation.
 
-3. **Rust scorer**
-   - Accepts node state and uncertainty inputs
-   - Computes KV-aware ranking
-   - Returns ordered candidate scores
+Every request is stored with its node snapshot and published as events.
 
-### Request flow
+**Node health.** Each node is in one of these states:
 
-1. Client sends request to router `/generate`
-2. Router estimates request uncertainty
-3. Router gets latest node states
-4. Router ranks nodes:
-   - in Python for `least_loaded` and `round_robin`
-   - via Rust service for `kv_aware` when enabled
-5. Router forwards request to best candidate
-6. On failure, router retries the next ranked node
-7. Router returns response with routing metadata and metrics snapshot
+| State | Meaning |
+|---|---|
+| `healthy` | Polled successfully within the last 6 s. |
+| `degraded` | A forward to it failed in the last 15 s. It is excluded from routing until the window ends. |
+| `stale` | It has not been polled successfully for more than 6 s. |
+| `unreachable` | The poll failed. |
+| `unknown` | It has not been polled yet. |
+
+The original polling defaults were interval 5 s and stale 10 s. They are now 2 s and 6 s so the console reacts faster. Both are configurable.
+
+### What was preserved
+
+- The original FastAPI router module, the `kv_aware` / `least_loaded` / `round_robin` strategies and the KV-aware formula.
+- The heuristic uncertainty estimator, the fallback loop and the Python ↔ Rust `/score` interop.
+- `POST /generate`, `GET /health` and `GET /metrics/router`. Their original fields are unchanged, and new fields are only added.
+- The `benchmark.py` CLI, which now uses the same benchmark core as the UI.
 
 ---
 
-## Repository Structure
+## The console
 
-```text
-.
-├── benchmark.py
-├── mock_node.py
-├── kv_router/
-│   ├── config.yaml
-│   ├── logging_utils.py
-│   ├── metrics.py
-│   ├── models.py
-│   ├── node_registry.py
-│   ├── router.py
-│   ├── scoring.py
-│   └── uncertainty.py
-└── rust_scorer/
-    ├── Cargo.toml
-    └── src/main.rs
+The console has eight pages. All of them read from the router API and update over the WebSocket. No metric in the UI is hardcoded.
+
+| Page | What it does |
+|---|---|
+| **System Overview** | Request totals, success/failure, fallbacks, latency p50/p95, uncertainty, node health, KV utilisation, strategy distribution, request activity, latency trend and a live event feed. |
+| **Inference Playground** | Sends a real `/generate` request with a chosen strategy, max tokens, temperature and session. Shows the selected node, scorer (Rust or Python), candidate ranking with per-term contributions, the execution timeline, forward attempts, a server-generated explanation and the upstream response. Mock output is labelled as mock. |
+| **Live Node Topology** | Router, scorer and node graph. Packets animate only for real `routing.decision` events. Click a node to see its KV and load history, failures and recent requests. |
+| **Routing Intelligence** | A dry-run `POST /api/routing/preview` that is re-scored on every node snapshot, so you can watch the KV-aware ranking change as cache usage changes. It also shows a per-term score table and recent decisions. |
+| **Failure Simulation Lab** | Per-node controls: hard down, failure probability, KV usage, load and jitter. Includes a 10-step guided scenario (normal → inject failure → 503 → degraded → fallback → metrics), traffic bursts and status-transition events. |
+| **Benchmark Laboratory** | Runs benchmarks in the router with live progress. Results show p50/p95/p99, throughput, distribution, failures/fallbacks and scorer, plus a history of past runs. |
+| **Request Explorer** | Every stored request, with search and filters by strategy, node, status and source. Opening one shows its full trace. |
+| **System Configuration** | Default strategy, scoring weights, polling, toggling Rust scoring, a Rust health check, node endpoints and the admin token, which is kept in the browser tab only. |
+
+| | |
+|---|---|
+| ![Playground](docs/screenshots/02-playground.png) | ![Failure lab](docs/screenshots/05-failure-lab.png) |
+| ![Routing intelligence](docs/screenshots/04-routing-intelligence.png) | ![Benchmarks](docs/screenshots/06-benchmarks.png) |
+| ![Topology](docs/screenshots/03-topology.png) | ![Request trace](docs/screenshots/07-request-trace.png) |
+
+These screenshots come from the running application. The Playwright suite captures them with `SCREENSHOTS=1 npm run e2e`.
+
+**Live updates.** The browser connects to `/ws/events`. Every event carries a monotonically increasing `seq`.
+
+- On connect, the server sends a `hello` with an overview snapshot.
+- The client drops duplicate and out-of-order events.
+- It reconnects with exponential backoff and asks for `?after=<last seq>` so missed events are replayed from the ring buffer.
+- While the socket is down, the UI falls back to polling and shows the state in the top bar.
+
+---
+
+## Routing strategies and scoring
+
+**`kv_aware`** ranks nodes by this score:
+
+```
+score = affinity·prefix_affinity + α·free_kv_ratio − β·load_ratio − γ·uncertainty·cache_pressure − δ·stale_penalty
+```
+
+The default weights are α=1.0, β=0.25, γ=1.0, δ=2.0 and affinity=0.5. The terms are:
+
+| Term | Meaning |
+|---|---|
+| `free_kv_ratio` | 1 − kv_used/kv_capacity |
+| `cache_pressure` | kv_used/kv_capacity |
+| `load_ratio` | active_requests/max_active_requests |
+| `prefix_affinity` | 1 if `hash(session_id or prompt prefix) % n` points to this node, otherwise 0 |
+
+`prefix_affinity` is a **hash heuristic** for session stickiness. It is **not** a measured prefix-cache hit. Uncertain requests are pushed away from nodes whose caches are under pressure.
+
+The engine returns each term's signed contribution. The UI draws those values. It does not compute its own.
+
+**`least_loaded`** scores `−load_ratio − stale_penalty`.
+
+**`round_robin`** uses a global rotation and skips unhealthy nodes.
+
+**Explanations** ("Why was this node selected?") are generated on the server by `kv_router/explain.py`, using only that request's scores, node snapshot and attempt log. They are not model-written.
+
+---
+
+## Python / Rust scoring
+
+`rust_scorer/` is an actix-web service.
+
+- `POST /score` implements the same KV-aware formula, including the affinity term, and returns per-term contributions.
+- `GET /health` reports the version, uptime and request count.
+- It has 4 unit tests (`cargo test`).
+
+The router uses Rust for `kv_aware` scoring when `rust_scorer.enabled` is true and the service is reachable. The router:
+
+- runs a background health check against `/health`;
+- on any Rust error (connection refused, timeout, a non-2xx response, or a response whose node set doesn't match), scores the same request in Python;
+- records `scoring.scorer = "python"` and `rust_error` for that request.
+
+The UI shows **"Scored in Rust"** only when `scoring.scorer == "rust"` for that request. The tests in `tests/test_rust_integration.py` launch the real Rust binary and check:
+
+- Rust and Python scores agree to 1e-6;
+- killing Rust makes the router fall back to Python;
+- turning Rust off at runtime makes the router use Python.
+
+`least_loaded` and `round_robin` are always scored in Python.
+
+---
+
+## API
+
+The original contracts are unchanged, with new fields only added:
+
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/generate` | Body: `prompt` (1–32000 chars), `max_tokens` (1–8192), `temperature` (0–2), `routing_strategy?`, `session_id?`. The response adds `request_id`, `routing_strategy`, `scoring`, `attempts`, `fallback`, `router_latency_ms`, `upstream_latency_ms`, `backend`, `timeline` and `explanation`. Returns 503 when no node can serve. |
+| GET | `/health` | Router status, node counts, weights and `backend_mode`. |
+| GET | `/metrics/router` | Counters, averages and per-node selections. |
+
+Platform API:
+
+| Method | Path | |
+|---|---|---|
+| GET | `/api/overview` | Everything the overview page needs, in one call. |
+| GET | `/api/nodes`, `/api/nodes/{name\|url}` | Node state, stats, KV history and recent requests. |
+| GET | `/api/nodes/{id}/health`, `/api/nodes/{id}/metrics` | |
+| POST | `/api/routing/preview` | Dry-run scoring. Nothing is forwarded or recorded. |
+| GET | `/api/routing/decisions` | Recent decisions. |
+| GET/DELETE | `/api/requests`, GET `/api/requests/{id}` | Filters: `strategy`, `node`, `status`, `source`, `since`, `q`, `limit`, `offset`. |
+| GET | `/api/rust/health` | Forces a health check. |
+| GET | `/api/events` | Recent events. |
+| WS | `/ws/events` | Live events. `?after=<seq>` replays. |
+| GET/POST | `/api/benchmarks`, `/api/benchmarks/current`, `/api/benchmarks/{id}`, `/api/benchmarks/cancel`, `/api/benchmarks/workloads` | Only one run at a time; a second start returns 409. |
+| GET/PATCH | `/api/config` | Runtime-safe settings, validated. Secrets are never returned. |
+| GET/POST/PATCH | `/api/simulation`, `/api/simulation/nodes/{id}` (+ `/disable`, `/restore`, `/inject-failure`), `/api/simulation/reset`, `/api/simulation/burst` | Mock backend only. See below. |
+
+Every response has an `X-Request-ID` header. Logs are written as JSON lines.
+
+---
+
+## Configuration
+
+`kv_router/config.yaml` holds the defaults. Environment variables override them:
+
+| Variable | Effect |
+|---|---|
+| `KVROUTE_CONFIG` | Path to another YAML config. |
+| `KVROUTE_NODES` | Comma list of `url` or `name=url`. |
+| `KVROUTE_BACKEND` | `mock` (default) or `vllm`. |
+| `KVROUTE_VLLM_MODEL` | Model name for `/v1/completions`. The default is the first one from `/v1/models`. |
+| `KVROUTE_RUST_SCORER_URL`, `KVROUTE_RUST_SCORER_ENABLED` | Rust scorer settings. |
+| `KVROUTE_SIMULATION_ENABLED` | Enables the failure-simulation endpoints. They are always off for non-mock backends. |
+| `KVROUTE_ADMIN_TOKEN` | If set, every mutating `/api/*` call needs an `X-Admin-Token` header. |
+| `MOCK_ADMIN_TOKEN` | Token for the mock nodes' `/admin/*` endpoints. |
+| `KVROUTE_DB_PATH` | SQLite file. |
+| `KVROUTE_SELF_URL` | URL the benchmark runner uses to call `/generate`. |
+| `KVROUTE_CORS_ORIGINS` | Comma list of allowed origins. |
+| `KVROUTE_SERVE_FRONTEND`, `KVROUTE_FRONTEND_DIST` | Serve the built console from the router. |
+
+---
+
+## vLLM backend
+
+Set `KVROUTE_BACKEND=vllm` and point `KVROUTE_NODES` at vLLM OpenAI-compatible servers:
+
+```bash
+vllm serve Qwen/Qwen2.5-0.5B-Instruct --port 8001        # on each GPU host
+KVROUTE_BACKEND=vllm KVROUTE_NODES=w1=http://gpu1:8001,w2=http://gpu2:8001 \
+  .venv/bin/uvicorn kv_router.router:app --port 8000
+# or: VLLM_NODES=... docker compose -f docker-compose.yml -f docker-compose.vllm.yml up --build router rust-scorer frontend
+```
+
+The `VLLMBackend` in `kv_router/backends.py` does the following:
+
+- It reads the Prometheus `/metrics` endpoint:
+  - `vllm:kv_cache_usage_perc` (or the older `vllm:gpu_cache_usage_perc`) becomes KV utilisation in percent;
+  - `num_requests_running` becomes active requests;
+  - `num_requests_waiting` is shown as the queue;
+  - prefix-cache hit rate is shown only when vLLM exposes the counters.
+- It generates through `POST /v1/completions`.
+
+In vLLM mode the UI shows the model's real output without the mock notice, and the simulation endpoints return 403.
+
+**Verification status:** the vLLM adapter is covered by unit tests that parse real vLLM metric text and use a mocked `/v1/completions`. It has **not** been run against a live vLLM server in this repository, because no GPU was available.
+
+---
+
+## Failure simulation and safety
+
+The Failure Lab changes the **real behaviour of the mock node processes** through their `/admin/state` and `/admin/reset` APIs. It can:
+
+- force 503s (`down`), which the health poller detects;
+- set a generation failure probability, so `/metrics` stays healthy and the router finds out only when a forward fails, which is how fallback is shown;
+- change KV usage, base load and jitter.
+
+The router then discovers these changes the same way it would in production.
+
+Protections:
+
+- The simulation endpoints exist only when `simulation.enabled` is true **and** every node uses the mock backend. Otherwise they return 403.
+- If `KVROUTE_ADMIN_TOKEN` is set, mutating endpoints need `X-Admin-Token`. The console asks for the token and keeps it in `sessionStorage`. The server never sends a token to the browser.
+- In Docker, the mock nodes' admin ports are not published.
+
+**Public deployments:** set `KVROUTE_ADMIN_TOKEN` and `KVROUTE_SIMULATION_ENABLED=false`, and don't publish the mock nodes.
+
+---
+
+## Benchmarks
+
+Benchmarks send **real HTTP requests** to the router's `/generate`. They are tagged with `X-KVRoute-Source: benchmark`, so they appear in metrics and the Request Explorer.
+
+You can start one in two ways:
+
+- from the console, which calls `POST /api/benchmarks`;
+- from the CLI:
+
+```bash
+.venv/bin/python benchmark.py --requests 30 --concurrency 4 --workload default --strategies kv_aware,least_loaded,round_robin
+```
+
+Workloads:
+
+| Workload | Description |
+|---|---|
+| `default` | The 5 prompts from the original script. |
+| `short_chat` | Short chat prompts. |
+| `long_context` | Long-context prompts. |
+| `single_session` | One session, to exercise affinity. |
+
+By default, *isolate strategies* clears degrade windows before each strategy so that one strategy's failures don't bias the next. An optional failure condition puts a node down or makes it fail during the run, and the node is restored afterwards.
+
+Against mock nodes the numbers measure **routing behaviour**: distribution, fallback rate and router overhead on top of a simulated 50–200 ms delay. They are **not** LLM inference performance. The UI says so on every mock run. The baseline output of the original benchmark is in `docs/baseline_benchmark_original.txt`.
+
+---
+
+## Testing
+
+```bash
+# Backend: unit, API, WebSocket and real Rust-binary integration (50 tests)
+.venv/bin/python -m pytest -q
+
+# Rust scorer unit tests (4)
+(cd rust_scorer && cargo test)
+
+# Frontend: component, API-client and LiveSocket tests (vitest + Testing Library; 15 tests)
+(cd frontend && npm test)
+
+# End-to-end against a running stack (Playwright + Chromium; 7 tests)
+scripts/run_local.sh && (cd frontend && npm run build && npx playwright install chromium && npm run e2e)
+```
+
+The e2e suite covers:
+
+1. Startup and backend health.
+2. Navigation across all 8 pages.
+3. Node registration.
+4. The WebSocket connection.
+5. A playground request and its routing result.
+6. The guided failure scenario, from injected failure to 503, degraded and fallback.
+7. A benchmark run through the UI, checked against the API.
+8. Live metric updates without a reload.
+9. The request trace drawer.
+
+---
+
+## Repository layout
+
+```
+kv_router/            router package
+  router.py           FastAPI app factory + endpoints (original contracts kept)
+  engine.py           RoutingEngine: score → forward → fallback, traces, Rust status
+  scoring.py          strategy scoring + per-term contributions
+  uncertainty.py      heuristic uncertainty estimator (original)
+  node_registry.py    health polling, status classification, stats, KV history
+  backends.py         MockBackend / VLLMBackend (Prometheus parsing, /v1/completions)
+  events.py           seq-numbered event bus for /ws/events
+  store.py            SQLite request traces + benchmark runs
+  explain.py          trace-derived explanations
+  benchmarking.py     benchmark core shared by benchmark.py and the API
+  bench_manager.py    one-at-a-time benchmark runner with progress events
+  simulation.py       mock-node failure simulation (guarded)
+  config.py, config.yaml, metrics.py, models.py, logging_utils.py
+rust_scorer/          actix-web scoring service (+ Dockerfile)
+mock_node.py          mock inference node with admin API
+benchmark.py          CLI benchmark
+frontend/             React + TypeScript + Vite console (+ Dockerfile, nginx.conf)
+  src/pages/          the 8 pages
+  src/components/     shared UI, charts, topology, ranking, traces
+  src/services/       API client, LiveSocket
+  e2e/                Playwright tests
+tests/                pytest suite
+scripts/              run_local.sh / stop_local.sh
+docker-compose.yml    full mock stack;  docker-compose.vllm.yml  optional vLLM override
 ```
 
 ---
 
-## Requirements
-
-- Python 3.11+
-- Rust (optional, for Rust scorer)
-- macOS/Linux shell environment
-
----
-
-## Setup
-
-### 1. Create Python environment
-
-```bash
-cd ~/uncertainty-aware-kv-cache-routing
-python3.11 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-### 2. Optional: install Rust
-If Rust is not installed:
-
-```bash
-brew install rust
-```
-
-or install through `rustup`.
-
----
-
-## Running the System
-
-You need 4-5 terminals.
-
-### Terminal 1: mock node 1
-```bash
-cd ~/uncertainty-aware-kv-cache-routing
-source .venv/bin/activate
-NODE_NAME=node1 FAILURE_RATE=0.0 KV_USED_MB_BASE=1200 ACTIVE_REQUESTS_BASE=2 uvicorn mock_node:app --host 0.0.0.0 --port 8101
-```
-
-### Terminal 2: mock node 2
-This node is configured with higher failure probability to exercise fallback.
-
-```bash
-cd ~/uncertainty-aware-kv-cache-routing
-source .venv/bin/activate
-NODE_NAME=node2 FAILURE_RATE=0.9 KV_USED_MB_BASE=800 ACTIVE_REQUESTS_BASE=1 uvicorn mock_node:app --host 0.0.0.0 --port 8102
-```
-
-### Terminal 3: mock node 3
-```bash
-cd ~/uncertainty-aware-kv-cache-routing
-source .venv/bin/activate
-NODE_NAME=node3 FAILURE_RATE=0.0 KV_USED_MB_BASE=3200 ACTIVE_REQUESTS_BASE=1 uvicorn mock_node:app --host 0.0.0.0 --port 8103
-```
-
-### Terminal 4: Rust scorer
-```bash
-cd ~/uncertainty-aware-kv-cache-routing/rust_scorer
-cargo run
-```
-
-Expected output:
-```text
-Rust scorer listening on 0.0.0.0:9000
-```
-
-### Terminal 5: router
-```bash
-cd ~/uncertainty-aware-kv-cache-routing
-source .venv/bin/activate
-uvicorn kv_router.router:app --host 0.0.0.0 --port 8000
-```
-
----
-
-## Verify the System
-
-### Health check
-```bash
-curl http://localhost:8000/health
-```
-
-Expected fields include:
-- `status: ok`
-- `healthy_node_count`
-- `rust_scorer.enabled: true`
-
-### Example generation request
-```bash
-curl -X POST "http://localhost:8000/generate" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "prompt": "Explain uncertainty-aware KV-cache routing in vLLM",
-    "max_tokens": 64,
-    "temperature": 0.8,
-    "routing_strategy": "kv_aware",
-    "session_id": "session-1"
-  }'
-```
-
-Example response includes:
-- `selected_node`
-- `tried_nodes`
-- `uncertainty`
-- `routing_scores`
-- `router_metrics`
-- `upstream_response`
-
----
-
-## Benchmark
-
-Run:
-
-```bash
-cd ~/uncertainty-aware-kv-cache-routing
-source .venv/bin/activate
-python benchmark.py
-```
-
-The benchmark sends requests using:
-- `kv_aware`
-- `least_loaded`
-- `round_robin`
-
-and prints:
-- per-request routing decisions
-- fallback behavior
-- average latency
-- p95 latency
-- selection counts
-
----
-
-## Example Benchmark Results
-
-From one sample run:
-
-| Strategy     | Avg Latency (ms) | P95 Latency (ms) | Fallbacks | Selection Distribution |
-|--------------|-----------------:|-----------------:|----------:|------------------------|
-| kv_aware     | 141.87           | 213.70           | 1         | node1: 19, node3: 10, node2: 1 |
-| least_loaded | 133.48           | 214.55           | 0         | node1: 27, node3: 3 |
-| round_robin  | 144.61           | 223.07           | 0         | node1: 20, node3: 10 |
-
-> These results come from a mock-node benchmark with randomized metrics and injected failures, so they should be interpreted as prototype behavior rather than production performance claims.
-
----
-
-## Rust Scorer Integration
-
-The router can delegate KV-aware ranking to the Rust service.
-
-### Config
-`kv_router/config.yaml`:
-
-```yaml
-rust_scorer:
-  enabled: true
-  url: "http://localhost:9000/score"
-```
-
-### Behavior
-- `kv_aware` uses Rust scoring when enabled and available
-- `least_loaded` and `round_robin` stay in Python
-- if the Rust scorer is unavailable, the router falls back to Python scoring automatically
-
-This gives the system a hybrid design:
-- **Python** for orchestration and control-plane behavior
-- **Rust** for performance-oriented scoring logic
-
----
-
-## Routing Strategies
-
-### `kv_aware`
-Ranks nodes using:
-- free KV capacity
-- cache pressure
-- active request load
-- request uncertainty
-- stale-node penalty
-
-This strategy is the main experimental routing mode.
-
-### `least_loaded`
-Selects nodes primarily by active request load.
-
-### `round_robin`
-Cycles request preference across nodes and relies on fallback if a selected node fails.
-
----
-
-## Observability
-
-### Router health
-```bash
-curl http://localhost:8000/health
-```
-
-### Router metrics
-```bash
-curl http://localhost:8000/metrics/router
-```
-
-Metrics include:
-- uptime
-- request counts
-- failed requests
-- fallback count
-- selected nodes
-- average uncertainty
-- average router latency
-- average upstream latency
-
-### Node metrics
-```bash
-curl http://localhost:8101/metrics
-curl http://localhost:8102/metrics
-curl http://localhost:8103/metrics
-```
-
----
-
-## Design Notes
-
-This project is a **prototype**, not a production router.
-
-### Simplifications
-- mock nodes instead of real vLLM workers
-- heuristic uncertainty estimator
-- heuristic KV-affinity scoring
-- synthetic benchmark workload
-- no real distributed scheduler or autoscaling
-
-### Why it is still useful
-It demonstrates:
-- systems decomposition
-- multi-node routing logic
-- failure handling
-- control plane / data plane separation
-- Python/Rust interoperability
-- measurable benchmark outputs
-
----
-
-## Future Work
-
-- integrate with real vLLM servers
-- track real prefix/KV reuse instead of heuristic affinity
-- add better workload generation
-- export metrics to Prometheus
-- add plotting for benchmark output
-- support streaming responses
-- add request admission control and queueing
-- extend Rust scorer with richer scoring signals
-
----
-
-## Troubleshooting
-
-### Router fails with Python typing errors
-Use Python 3.11+.
-
-Check:
-```bash
-python --version
-```
-
-### Router says no healthy nodes
-Verify node processes are running:
-
-```bash
-curl http://localhost:8101/metrics
-curl http://localhost:8102/metrics
-curl http://localhost:8103/metrics
-```
-
-### Port already in use
-Find and kill the old process:
-
-```bash
-lsof -i :8000
-kill -9 <PID>
-```
-
-### Rust scorer unavailable
-Check:
-```bash
-curl http://localhost:9000/score
-```
-
-or restart:
-
-```bash
-cd rust_scorer
-cargo run
-```
-
-If Rust is down, the router should still fall back to Python KV-aware scoring.
-
----
-
-## Summary
-
-This project explores **uncertainty-aware and KV-cache-aware routing for LLM inference** with:
-- multi-node health polling
-- strategy-based routing
-- fallback on failure
-- router-level observability
-- a hybrid Python + Rust architecture
-
-It is intended as a practical prototype for experimenting with routing policies in distributed LLM serving.
+## Limitations
+
+- **Mock nodes are not LLMs.** Their KV usage and load are synthetic, and their text is a template. Latency is the simulated delay plus real router and network overhead.
+- **The vLLM integration has not been run against a live vLLM server** here. It is covered only by unit tests with recorded metric text and mocked completions.
+- `prefix_affinity` is a hash heuristic for stickiness, not a measured prefix-cache hit. The uncertainty estimator is a lexical heuristic, not a model-based confidence.
+- State is per process: metrics and node stats are in memory and reset on restart, and traces and benchmarks are in a local SQLite file. Running several router replicas would need shared state, which is not implemented.
+- There is no streaming generation. `/generate` returns the full response.
+- The router has no authentication of its own beyond the optional admin token on mutating endpoints. Put it behind your own gateway if you expose it.
+- Benchmarks run inside the router process, so on one machine they compete with it for CPU. Results compare strategies; they don't measure capacity.

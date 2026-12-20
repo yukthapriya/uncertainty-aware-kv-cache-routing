@@ -157,3 +157,29 @@ def test_metrics_percentiles_and_timeseries():
     ts = m.timeseries()
     assert ts[-1]["requests"] == 2 and ts[-1]["failed"] == 1
     assert m.snapshot().requests_total == 1
+
+
+async def test_vllm_backend_generate_uses_v1_completions():
+    import httpx
+    from kv_router.backends import VLLMBackend
+    from kv_router.config import NodeSpec
+    from kv_router.models import GenerateRequest
+
+    seen = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append((req.method, req.url.path))
+        if req.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "qwen-test"}]})
+        if req.url.path == "/v1/completions":
+            import json as _json
+            body = _json.loads(req.content)
+            assert body["model"] == "qwen-test" and body["prompt"] == "hello" and body["max_tokens"] == 7
+            return httpx.Response(200, json={"model": "qwen-test", "choices": [{"text": " world", "finish_reason": "length"}], "usage": {"completion_tokens": 7}})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        out = await VLLMBackend().generate(client, NodeSpec(url="http://w1", name="w1", backend="vllm", model=None), GenerateRequest(prompt="hello", max_tokens=7), 5.0)
+    assert seen == [("GET", "/v1/models"), ("POST", "/v1/completions")]
+    assert out["text"] == " world" and out["model"] == "qwen-test"
+    assert not out.get("mock")
