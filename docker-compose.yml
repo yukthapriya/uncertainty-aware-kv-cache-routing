@@ -3,8 +3,12 @@
 #   UI:  http://localhost:${KVROUTE_UI_PORT:-8080}
 #   API: http://localhost:${KVROUTE_API_PORT:-8000}
 #
-# Mock-node admin APIs (failure injection) are only reachable on the internal
-# compose network; they are not published to the host.
+# Security defaults:
+#  * Published ports bind to 127.0.0.1 only (KVROUTE_BIND). Setting
+#    KVROUTE_BIND=0.0.0.0 exposes the stack to your network: set tokens first.
+#  * Authentication is enabled when KVROUTE_API_TOKEN and/or KVROUTE_ADMIN_TOKEN
+#    are set (e.g. in an untracked .env file). See README "Authentication".
+#  * Mock nodes and the Rust scorer are only reachable on the internal network.
 
 x-mock-node: &mock-node
   build: .
@@ -64,14 +68,21 @@ services:
     container_name: kv-router
     restart: unless-stopped
     ports:
-      - "${KVROUTE_API_PORT:-8000}:8000"
+      - "${KVROUTE_BIND:-127.0.0.1}:${KVROUTE_API_PORT:-8000}:8000"
     environment:
       KVROUTE_NODES: node1=http://mock-node-1:8101,node2=http://mock-node-2:8102,node3=http://mock-node-3:8103
       KVROUTE_BACKEND: mock
       KVROUTE_RUST_SCORER_URL: http://rust-scorer:9000/score
       KVROUTE_RUST_SCORER_ENABLED: "true"
       KVROUTE_SIMULATION_ENABLED: ${KVROUTE_SIMULATION_ENABLED:-true}
+      KVROUTE_API_TOKEN: ${KVROUTE_API_TOKEN:-}
       KVROUTE_ADMIN_TOKEN: ${KVROUTE_ADMIN_TOKEN:-}
+      KVROUTE_REQUIRE_AUTH: ${KVROUTE_REQUIRE_AUTH:-false}
+      # Host names the router answers to (DNS-rebinding protection). Add your
+      # domain here if you serve the UI under one.
+      KVROUTE_ALLOWED_HOSTS: ${KVROUTE_ALLOWED_HOSTS:-localhost,127.0.0.1,::1}
+      # nginx in the frontend container forwards the real client address
+      KVROUTE_TRUSTED_PROXIES: frontend
       MOCK_ADMIN_TOKEN: ${MOCK_ADMIN_TOKEN:-}
       KVROUTE_DB_PATH: /data/kvroute.db
       KVROUTE_SELF_URL: http://127.0.0.1:8000
@@ -94,7 +105,7 @@ services:
     container_name: kvroute-ui
     restart: unless-stopped
     ports:
-      - "${KVROUTE_UI_PORT:-8080}:80"
+      - "${KVROUTE_BIND:-127.0.0.1}:${KVROUTE_UI_PORT:-8080}:80"
     environment:
       ROUTER_UPSTREAM: router:8000
     depends_on:

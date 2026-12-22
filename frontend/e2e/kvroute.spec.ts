@@ -1,5 +1,32 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test as base, request as pwRequest, type APIRequestContext, type Page } from '@playwright/test'
 import path from 'node:path'
+
+/**
+ * Runs against a live stack. Against an authenticated deployment, pass the
+ * tokens through the environment (never hard-code them):
+ *   E2E_ADMIN_TOKEN=... E2E_API_TOKEN=... npm run e2e
+ * Without them the suite expects open local-development mode.
+ */
+const BASE = process.env.E2E_BASE_URL ?? 'http://localhost:8000'
+const ADMIN = process.env.E2E_ADMIN_TOKEN
+const VIEWER = process.env.E2E_API_TOKEN
+const newApi = (token?: string) =>
+  pwRequest.newContext({ baseURL: BASE, extraHTTPHeaders: token ? { Authorization: `Bearer ${token}` } : {} })
+
+const test = base.extend<{ request: APIRequestContext }>({
+  // API calls made by the tests themselves use the admin token (if any)
+  // (`provide`, not Playwright's usual `use`: the linter's React-hooks rule misreads `use(...)` as React's hook)
+  request: async ({}, provide) => {
+    const ctx = await newApi(ADMIN)
+    await provide(ctx)
+    await ctx.dispose()
+  },
+  // the browser signs in the way a user would: token in this tab's sessionStorage
+  page: async ({ page }, provide) => {
+    if (ADMIN) await page.addInitScript((t) => sessionStorage.setItem('kvroute.token', t), ADMIN)
+    await provide(page)
+  },
+})
 
 const SHOTS = process.env.SCREENSHOTS ? path.resolve(process.cwd(), '../docs/screenshots') : null
 async function shot(page: Page, name: string) {
@@ -8,10 +35,14 @@ async function shot(page: Page, name: string) {
 
 test.describe.configure({ mode: 'serial' })
 
-test.beforeAll(async ({ request }) => {
+test.beforeAll(async () => {
+  const request = await newApi(ADMIN)
+  // Status + body in the message: a proxy 502 must be distinguishable from a 401/403.
   const r = await request.post('/api/simulation/reset', { data: { clear_metrics: true } })
-  expect(r.ok()).toBeTruthy()
-  await request.patch('/api/config', { data: { rust_enabled: true, default_strategy: 'kv_aware' } })
+  expect(r.status(), `POST /api/simulation/reset: ${await r.text()}`).toBe(200)
+  const c = await request.patch('/api/config', { data: { rust_enabled: true, default_strategy: 'kv_aware' } })
+  expect(c.status(), `PATCH /api/config: ${await c.text()}`).toBe(200)
+  await request.dispose()
 })
 
 test('1-2. application starts and backend is healthy', async ({ page, request }) => {
@@ -123,4 +154,45 @@ test('request explorer opens a full trace; screenshots of remaining pages', asyn
   await page.goto('/settings')
   await expect(page.getByText('Use Rust for KV-aware scoring')).toBeVisible()
   await shot(page, '08-settings')
+})
+
+test('auth: sign-in required, viewer cannot run admin actions, sign-out', async ({ browser, request }) => {
+  test.skip(!ADMIN || !VIEWER, 'needs E2E_ADMIN_TOKEN and E2E_API_TOKEN against a stack with authentication enabled')
+  const anon = await newApi()
+  expect((await anon.get('/api/overview')).status()).toBe(401)
+  expect((await anon.get('/api/requests')).status()).toBe(401)
+  expect((await anon.post('/api/simulation/reset', { data: {} })).status()).toBe(401)
+  expect(await (await anon.get('/health')).json()).toEqual({ status: 'ok', auth: 'required' })
+  await anon.dispose()
+
+  const ctx = await browser.newContext({ baseURL: BASE, viewport: { width: 1480, height: 940 } })
+  const p = await ctx.newPage()
+  await p.goto('/')
+  await expect(p.getByTestId('signin-form')).toBeVisible()
+  await expect(p.getByTestId('metric-total-value')).toHaveCount(0)
+  await shot(p, '00-sign-in')
+  await p.getByTestId('signin-token').fill('wrong-token-wrong-token')
+  await p.getByRole('button', { name: 'Sign in' }).click()
+  await expect(p.getByTestId('signin-error')).toBeVisible()
+  await p.getByTestId('signin-token').fill(VIEWER!)
+  await p.getByRole('button', { name: 'Sign in' }).click()
+  await expect(p.getByTestId('metric-total-value')).toHaveText(/\d/)
+  await expect(p.getByTestId('connection-status')).toContainText('Live') // ticketed WebSocket handshake
+  await p.goto('/failure-lab')
+  await p.getByRole('button', { name: /Disable \(hard down\)/ }).first().click()
+  await expect(p.getByText('admin token required for this action').first()).toBeVisible()
+  const sim = await (await request.get('/api/simulation')).json()
+  expect(sim.nodes.every((n: { behaviour: { down: boolean } }) => !n.behaviour.down)).toBe(true)
+  await p.goto('/settings')
+  await expect(p.getByTestId('access-panel')).toContainText('viewer')
+  await p.getByTestId('sign-out').click()
+  await expect(p.getByTestId('signin-form')).toBeVisible()
+  await ctx.close()
+})
+
+test('open local-development mode needs no sign-in and says so', async ({ page }) => {
+  test.skip(!!ADMIN, 'stack has authentication enabled')
+  await page.goto('/settings')
+  await expect(page.getByTestId('signin-form')).toHaveCount(0)
+  await expect(page.getByTestId('auth-disabled-warning')).toBeVisible()
 })

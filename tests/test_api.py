@@ -195,7 +195,7 @@ async def test_config_patch_validation(stack):
     r = await stack.patch("/api/config", json={"max_active_requests": 32, "forward_timeout_s": 10})
     assert r.status_code == 200 and r.json()["router"]["max_active_requests"] == 32
     cfg = (await stack.get("/api/config")).json()
-    assert "admin_token" not in str(cfg).replace("admin_token_required", "")
+    assert cfg["auth"]["admin_token_configured"] is False and cfg["auth"]["enabled"] is False
 
 
 async def test_node_detail_and_unknown_node(stack):
@@ -247,13 +247,15 @@ async def test_simulation_disabled_for_vllm_backend(tmp_path):
 
 
 async def test_admin_token_required_when_configured(tmp_path):
-    app, transport, _ = build_stack(tmp_path, admin_token="s3cret")
+    app, transport, _ = build_stack(tmp_path, admin_token="s3cret-admin-token-123456")
     async with httpx.AsyncClient(transport=transport, base_url="http://router.test:8000") as c:
         assert (await c.post("/api/simulation/nodes/node1/disable")).status_code == 401
         assert (await c.patch("/api/config", json={"rust_enabled": False})).status_code == 401
-        ok = await c.post("/api/simulation/nodes/node1/disable", headers={"X-Admin-Token": "s3cret"})
+        # legacy X-Admin-Token header is still accepted
+        ok = await c.post("/api/simulation/nodes/node1/disable", headers={"X-Admin-Token": "s3cret-admin-token-123456"})
         assert ok.status_code == 200
-        assert (await c.get("/api/config")).json()["admin_token_required"] is True
+        cfg = (await c.get("/api/config", headers={"Authorization": "Bearer s3cret-admin-token-123456"})).json()
+        assert cfg["admin_token_required"] is True and "s3cret-admin-token-123456" not in str(cfg)
     import os
     os.environ.pop("KVROUTE_ADMIN_TOKEN", None)
 

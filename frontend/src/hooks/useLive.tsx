@@ -25,6 +25,8 @@ const OVERVIEW_TRIGGERS = new Set([
   'request.completed',
   'request.failed',
   'rust.status_changed',
+  'rust.circuit_opened',
+  'rust.circuit_closed',
   'config.updated',
   'simulation.reset',
   'simulation.node_updated',
@@ -95,7 +97,7 @@ export function LiveProvider({ children, socketFactory }: { children: ReactNode;
       if (OVERVIEW_TRIGGERS.has(e.type)) scheduleOverview()
     }
     const factory = socketFactory ?? ((o) => new LiveSocket(o))
-    const socket = factory({ onEvent, onState: (s) => setConnection(s) })
+    const socket = factory({ onEvent, onState: (s) => setConnection(s), getTicket: () => api.wsTicket().then((r) => r.ticket) })
     socket.start()
     return () => {
       socket.stop()

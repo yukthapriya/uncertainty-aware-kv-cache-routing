@@ -49,6 +49,10 @@ export function eventLine(e: LiveEvent, names: Record<string, string>): { text: 
       return { text: `Attempt on ${nodeName(d.failed_node as string, names)} failed → trying next candidate`, tone: 'warn' }
     case 'node.health_changed':
       return { text: `${d.node_name}: ${d.from} → ${d.to}`, tone: d.to === 'healthy' ? 'ok' : 'crit' }
+    case 'rust.circuit_opened':
+      return { text: `Rust circuit opened after ${d.consecutive_failures} failure(s): Python scoring for ${d.cooldown_s}s`, tone: 'crit' }
+    case 'rust.circuit_closed':
+      return { text: `Rust circuit closed (${d.reason})`, tone: 'ok' }
     case 'rust.status_changed':
       return { text: `Rust scorer ${d.from} → ${d.to}`, tone: d.to === 'up' ? 'ok' : 'crit' }
     case 'simulation.node_updated':

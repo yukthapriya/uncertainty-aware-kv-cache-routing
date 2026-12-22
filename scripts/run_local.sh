@@ -6,6 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PY=${PYTHON:-.venv/bin/python}
+export PYTHONUNBUFFERED=1
 LOG_DIR=${LOG_DIR:-.run}
 mkdir -p "$LOG_DIR"
 

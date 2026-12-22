@@ -6,6 +6,8 @@ export interface LiveSocketOptions {
   url?: string
   onEvent: (event: LiveEvent) => void
   onState: (state: ConnectionState, info: { attempts: number; lastSeq: number }) => void
+  /** Returns a one-time ticket for the handshake (authenticated deployments). */
+  getTicket?: () => Promise<string | null>
   /** Injected for tests. */
   WebSocketImpl?: typeof WebSocket
 }
@@ -28,16 +30,19 @@ export class LiveSocket {
     this.opts = opts
   }
 
-  private url(): string {
-    if (this.opts.url) return this.opts.url
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws'
-    const base = (import.meta.env.VITE_WS_BASE as string | undefined) ?? `${proto}://${location.host}`
-    return `${base}/ws/events${this.lastSeq ? `?after=${this.lastSeq}` : ''}`
+  private url(ticket: string | null): string {
+    const proto = typeof location !== 'undefined' && location.protocol === 'https:' ? 'wss' : 'ws'
+    const base = this.opts.url ?? `${(import.meta.env.VITE_WS_BASE as string | undefined) ?? `${proto}://${location.host}`}/ws/events`
+    const q = new URLSearchParams()
+    if (this.lastSeq) q.set('after', String(this.lastSeq))
+    if (ticket) q.set('ticket', ticket)
+    const qs = q.toString()
+    return qs ? `${base}?${qs}` : base
   }
 
   start() {
     this.stopped = false
-    this.connect()
+    void this.connect()
   }
 
   stop() {
@@ -48,12 +53,23 @@ export class LiveSocket {
     this.opts.onState('closed', { attempts: this.attempts, lastSeq: this.lastSeq })
   }
 
-  private connect() {
+  private async connect() {
     const Impl = this.opts.WebSocketImpl ?? WebSocket
     this.opts.onState(this.attempts ? 'reconnecting' : 'connecting', { attempts: this.attempts, lastSeq: this.lastSeq })
+    let ticket: string | null = null
+    if (this.opts.getTicket) {
+      try {
+        ticket = await this.opts.getTicket()
+      } catch {
+        // unauthenticated or router down: back off and try again
+        this.scheduleReconnect()
+        return
+      }
+      if (this.stopped) return
+    }
     let ws: WebSocket
     try {
-      ws = new Impl(this.url())
+      ws = new Impl(this.url(ticket))
     } catch {
       this.scheduleReconnect()
       return
@@ -91,9 +107,10 @@ export class LiveSocket {
   }
 
   private scheduleReconnect() {
+    if (this.stopped) return
     this.attempts += 1
     this.opts.onState('reconnecting', { attempts: this.attempts, lastSeq: this.lastSeq })
     const delay = Math.min(10_000, 500 * 2 ** Math.min(this.attempts - 1, 5)) * (0.75 + Math.random() * 0.5)
-    this.timer = setTimeout(() => this.connect(), delay)
+    this.timer = setTimeout(() => void this.connect(), delay)
   }
 }

@@ -10,8 +10,13 @@ override selected values so the same image runs locally and in Docker:
   KVROUTE_RUST_SCORER_URL      Rust scorer /score URL
   KVROUTE_RUST_SCORER_ENABLED  true | false
   KVROUTE_SIMULATION_ENABLED   true | false (failure lab; forced off for vLLM)
-  KVROUTE_ADMIN_TOKEN          if set, required (X-Admin-Token) for mutating
-                               simulation / config / benchmark endpoints
+  KVROUTE_API_TOKEN            bearer token for read access, /generate, live events
+  KVROUTE_ADMIN_TOKEN          bearer token for everything incl. simulation/config/benchmarks
+                               (either one set => authentication enabled; *_FILE variants supported)
+  KVROUTE_REQUIRE_AUTH         refuse to start without a token (recommended for any non-local deployment)
+  KVROUTE_ALLOWED_HOSTS        comma list of accepted Host names (DNS-rebinding protection)
+  KVROUTE_TRUSTED_PROXIES      IPs / CIDRs / hostnames whose X-Forwarded-For is trusted
+  KVROUTE_MAX_INFLIGHT         max concurrent /generate requests before 429
   KVROUTE_DB_PATH              SQLite file for request + benchmark history
   KVROUTE_SELF_URL             URL the benchmark runner uses to reach /generate
   KVROUTE_CORS_ORIGINS         comma list of allowed browser origins
@@ -23,6 +28,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from kv_router.security import SecuritySettings, load_security_settings
 
 import yaml
 
@@ -46,6 +53,7 @@ class AppConfig:
     db_path: str
     self_url: str
     cors_origins: list[str] = field(default_factory=list)
+    security: SecuritySettings = field(default_factory=SecuritySettings)
 
     @property
     def backend_mode(self) -> str:
@@ -121,6 +129,11 @@ def load_config(path: str | os.PathLike | None = None, overrides: dict[str, Any]
         rust["url"] = os.getenv("KVROUTE_RUST_SCORER_URL")
     rust["enabled"] = _truthy(os.getenv("KVROUTE_RUST_SCORER_ENABLED"), bool(rust.get("enabled", False)))
     rust.setdefault("timeout_s", 2.0)
+    rust.setdefault("failure_threshold", 3)
+    rust.setdefault("cooldown_s", 10.0)
+    rust["on_failure"] = os.getenv("KVROUTE_RUST_ON_FAILURE") or rust.get("on_failure", "python")
+    if rust["on_failure"] not in {"python", "reject"}:
+        raise ValueError("rust_scorer.on_failure must be 'python' or 'reject'")
 
     router = raw.setdefault("router", {})
     router.setdefault("default_strategy", "kv_aware")
@@ -133,11 +146,13 @@ def load_config(path: str | os.PathLike | None = None, overrides: dict[str, Any]
         raw=raw,
         nodes=nodes,
         simulation_enabled=simulation_enabled,
-        admin_token=os.getenv("KVROUTE_ADMIN_TOKEN") or None,
+        admin_token=None,
         db_path=os.getenv("KVROUTE_DB_PATH") or raw.get("storage", {}).get("db_path", "kvroute.db"),
         self_url=os.getenv("KVROUTE_SELF_URL") or raw.get("benchmark", {}).get("router_url", "http://127.0.0.1:8000"),
         cors_origins=[o.strip() for o in (os.getenv("KVROUTE_CORS_ORIGINS") or "").split(",") if o.strip()],
+        security=load_security_settings(raw),
     )
+    cfg.admin_token = cfg.security.admin_token
     # Failure injection drives the mock nodes' admin API; it has no meaning
     # (and must not be reachable) against real vLLM workers.
     if cfg.backend_mode != "mock":

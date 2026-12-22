@@ -5,7 +5,8 @@ import { useToast } from '../components/Toast'
 import { Badge, Button, Card, CardHeader, ErrorState, KV, Label, PageHeader, Segmented, Skeleton, Toggle, inputCls } from '../components/ui'
 import { useAsync } from '../hooks/useAsync'
 import { useLive, useLiveEvents } from '../hooks/useLive'
-import { api, getAdminToken, setAdminToken } from '../services/api'
+import { useAuth } from '../components/AuthGate'
+import { api } from '../services/api'
 import type { Strategy, SystemConfig, Weights } from '../types/api'
 import { STRATEGY_COLOR, STRATEGY_LABEL, ago, fmtMs, fmtTime } from '../utils/format'
 
@@ -50,7 +51,7 @@ export default function Settings() {
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [checking, setChecking] = useState(false)
-  const [token, setToken] = useState(getAdminToken() ?? '')
+  const { session, signOut } = useAuth()
 
   useEffect(() => {
     if (cfg.data && !draft) setDraft(toDraft(cfg.data))
@@ -133,7 +134,7 @@ export default function Settings() {
               <div className="border-t border-line pt-3">
                 <KV k="Generate path (mock backend)" v={c.router.generate_path} mono />
                 <KV k="Simulation controls" v={c.simulation_enabled ? 'enabled (mock only)' : 'disabled'} />
-                <KV k="Admin token required" v={c.admin_token_required ? 'yes' : 'no (local demo)'} />
+                <KV k="Authentication" v={c.auth?.enabled ? 'required (bearer token)' : 'disabled (local demo)'} />
                 <KV k="Request history" v={`${c.storage.engine} · ${c.storage.path}`} mono />
                 <KV k="Benchmark target" v={String(c.benchmark.router_url)} mono />
               </div>
@@ -157,7 +158,18 @@ export default function Settings() {
               <KV k="Score calls ok / failed" v={`${rust?.calls_ok ?? 0} / ${rust?.calls_failed ?? 0}`} />
               <KV k="Last score call" v={rust?.last_call_ts ? `${ago(rust.last_call_ts)} · ${fmtMs(rust.last_call_ms)}` : 'never'} />
               <KV k="Python fallbacks (since start)" v={overview?.rust_fallbacks ?? '—'} />
-              <KV k="Scorer timeout" v={`${c.timeouts.rust_scorer_timeout_s}s`} />
+              <KV k="Scorer timeout (hard limit)" v={`${c.timeouts.rust_scorer_timeout_s}s · ${rust?.timeouts ?? 0} timed out`} />
+              <KV
+                k="Circuit breaker"
+                v={
+                  <span data-testid="rust-circuit">
+                    {rust?.circuit ?? '—'}
+                    {rust?.circuit === 'open' && rust.circuit_open_until_ts ? ` until ${new Date(rust.circuit_open_until_ts * 1000).toLocaleTimeString()}` : ''}
+                    {` · ${rust?.skipped_calls ?? 0} skipped · opens after ${c.timeouts.rust_failure_threshold ?? '—'} failures for ${c.timeouts.rust_cooldown_s ?? '—'}s`}
+                  </span>
+                }
+              />
+              <KV k="When Rust is unavailable" v={c.timeouts.rust_on_failure === 'reject' ? 'reject request (503)' : 'score in Python'} />
               {rust?.error && <div className="rounded-md border border-crit/30 bg-crit/5 px-3 py-2 font-mono text-[11px] text-[#fda4af]">{rust.error}</div>}
               <Button size="sm" onClick={checkRust} loading={checking} icon={<RefreshCw className="size-3" />}>Run health check</Button>
             </div>
@@ -223,13 +235,24 @@ export default function Settings() {
                 <span className="text-fg">WebSocket {connection}</span>
                 <span className="text-fg-subtle">· {c.websocket.path} · {c.websocket.clients} client(s) connected</span>
               </div>
-              <div>
-                <Label htmlFor="token" hint="stored in this tab only">Admin token</Label>
-                <div className="flex gap-2">
-                  <input id="token" type="password" value={token} onChange={(e) => setToken(e.target.value)} placeholder={c.admin_token_required ? 'required for simulation/config/benchmarks' : 'not required on this deployment'} className={inputCls + ' py-1.5'} />
-                  <Button size="sm" onClick={() => { setAdminToken(token || null); toast('success', token ? 'Admin token saved for this tab' : 'Admin token cleared') }}>Save</Button>
-                </div>
-                <div className="mt-1 text-[11px] text-fg-subtle">Sent as X-Admin-Token on mutating requests. The router never sends its token to the browser.</div>
+              <div data-testid="access-panel">
+                {session?.auth_enabled ? (
+                  <>
+                    <KV k="Authentication" v="enabled" />
+                    <KV k="Signed in as" v={session.role ?? '—'} />
+                    <div className="mt-2 flex items-center justify-between gap-3">
+                      <span className="text-[11px] text-fg-subtle">
+                        {session.role === 'admin' ? 'Full control.' : 'Read and generate only; admin actions return 403.'} Token kept in this tab only.
+                      </span>
+                      <Button size="sm" onClick={signOut} data-testid="sign-out">Sign out</Button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] leading-relaxed text-warn" data-testid="auth-disabled-warning">
+                    Authentication is disabled: anyone who can reach this router can read request history and use admin
+                    actions. Fine on localhost; before exposing it, set KVROUTE_API_TOKEN and KVROUTE_ADMIN_TOKEN.
+                  </div>
+                )}
               </div>
             </div>
           </Card>

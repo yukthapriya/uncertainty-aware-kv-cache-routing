@@ -60,6 +60,10 @@ class RoutingFailure(Exception):
         self.trace = trace
 
 
+class RustUnavailable(Exception):
+    """Rust scoring failed and rust_scorer.on_failure is 'reject'."""
+
+
 class RustScorerStatus:
     def __init__(self) -> None:
         self.status = "unknown"  # unknown | up | down | disabled
@@ -71,6 +75,17 @@ class RustScorerStatus:
         self.calls_failed = 0
         self.last_call_ts: float | None = None
         self.last_call_ms: float | None = None
+        # circuit breaker
+        self.consecutive_failures = 0
+        self.open_until: float | None = None  # monotonic deadline while the circuit is open
+        self.open_until_ts: float | None = None  # wall-clock equivalent, for display
+        self.skipped_calls = 0
+        self.timeouts = 0
+
+    def circuit(self) -> str:
+        if self.open_until is None:
+            return "closed"
+        return "open" if time.monotonic() < self.open_until else "half_open"
 
     def as_dict(self, enabled: bool, url: str | None) -> dict[str, Any]:
         return {
@@ -87,6 +102,11 @@ class RustScorerStatus:
             "calls_failed": self.calls_failed,
             "last_call_ts": self.last_call_ts,
             "last_call_ms": self.last_call_ms,
+            "circuit": self.circuit(),
+            "circuit_open_until_ts": self.open_until_ts if self.circuit() == "open" else None,
+            "consecutive_failures": self.consecutive_failures,
+            "skipped_calls": self.skipped_calls,
+            "timeouts": self.timeouts,
         }
 
 
@@ -163,10 +183,16 @@ class RoutingEngine:
             base = url.rsplit("/", 1)[0] if url.endswith("/score") else url.rstrip("/")
             started = time.perf_counter()
             try:
-                r = await self.client.get(f"{base}/health", timeout=float(self.raw["rust_scorer"].get("timeout_s", 2.0)))
+                t = float(self.raw["rust_scorer"].get("timeout_s", 2.0))
+                try:
+                    r = await asyncio.wait_for(self.client.get(f"{base}/health", timeout=t), timeout=t)
+                except asyncio.TimeoutError as exc:
+                    raise TimeoutError(f"health check timed out after {t:g}s") from exc
                 r.raise_for_status()
                 self.rust.info = r.json()
                 self.rust.status, self.rust.error = "up", None
+                if self.rust.open_until is not None:
+                    self._close_circuit("health check succeeded")
             except Exception as exc:
                 self.rust.status, self.rust.error = "down", str(exc) or exc.__class__.__name__
                 self.rust.info = {}
@@ -206,10 +232,17 @@ class RoutingEngine:
             uncertainty=uncertainty, max_active_requests=self.max_active_requests, weights=self.weights, nodes=rust_nodes
         )
         started = time.perf_counter()
+        timeout_s = float(self.raw["rust_scorer"].get("timeout_s", 2.0))
         try:
-            response = await self.client.post(
-                self.rust_url, json=payload.model_dump(), timeout=float(self.raw["rust_scorer"].get("timeout_s", 2.0))
-            )
+            try:
+                # httpx timeouts are per phase (connect/read/write); wait_for bounds
+                # the whole call so a slow-dripping scorer cannot hold a request.
+                response = await asyncio.wait_for(
+                    self.client.post(self.rust_url, json=payload.model_dump(), timeout=timeout_s), timeout=timeout_s
+                )
+            except (asyncio.TimeoutError, httpx.TimeoutException) as exc:
+                self.rust.timeouts += 1
+                raise TimeoutError(f"Rust scorer timed out after {timeout_s:g}s") from exc
             response.raise_for_status()
             ranked = RustScorerResponse(**response.json()).ranked_nodes
             # Response validation: the scorer must rank exactly the nodes we sent.
@@ -218,14 +251,39 @@ class RoutingEngine:
             healthy_by_url = {s.url: (s.healthy, s.stale) for s in states}
             for r in ranked:
                 r.healthy, r.stale = healthy_by_url[r.node_url]
-        except Exception:
+        except Exception as exc:
             self.rust.calls_failed += 1
+            self._record_rust_failure(str(exc) or exc.__class__.__name__)
             raise
         finally:
             self.rust.last_call_ts = time.time()
             self.rust.last_call_ms = round((time.perf_counter() - started) * 1000, 3)
         self.rust.calls_ok += 1
+        self.rust.consecutive_failures = 0
+        if self.rust.open_until is not None:
+            self._close_circuit("scoring call succeeded")
         return ranked
+
+    # ----- Rust circuit breaker ----------------------------------------
+    def _record_rust_failure(self, error: str) -> None:
+        self.rust.consecutive_failures += 1
+        threshold = int(self.raw["rust_scorer"].get("failure_threshold", 3))
+        was_half_open = self.rust.circuit() == "half_open"
+        if threshold > 0 and (self.rust.consecutive_failures >= threshold or was_half_open):
+            cooldown = float(self.raw["rust_scorer"].get("cooldown_s", 10.0))
+            self.rust.open_until = time.monotonic() + cooldown
+            self.rust.open_until_ts = time.time() + cooldown
+            logger.warning("Rust scorer circuit opened for %.1fs after %d failure(s): %s",
+                           cooldown, self.rust.consecutive_failures, error)
+            self.events.publish("rust.circuit_opened", {
+                "consecutive_failures": self.rust.consecutive_failures, "cooldown_s": cooldown, "error": error[:300],
+            })
+
+    def _close_circuit(self, reason: str) -> None:
+        self.rust.open_until = self.rust.open_until_ts = None
+        self.rust.consecutive_failures = 0
+        logger.info("Rust scorer circuit closed: %s", reason)
+        self.events.publish("rust.circuit_closed", {"reason": reason})
 
     async def compute_ranked_scores(
         self, request: GenerateRequest, states: list[NodeState], strategy: str, preview: bool = False
@@ -260,13 +318,21 @@ class RoutingEngine:
             return ranked, uncertainty, info("python"), extra
 
         rust_error = None
+        attempted = False
         if self.rust_enabled:
-            try:
-                ranked = await self._score_with_rust(uncertainty, states, request)
-                return ranked, uncertainty, info("rust", attempted=True), extra
-            except Exception as exc:
-                rust_error = str(exc) or exc.__class__.__name__
-                logger.warning("Rust scorer unavailable, falling back to Python scoring: %s", rust_error)
+            if self.rust.circuit() == "open":
+                self.rust.skipped_calls += 1
+                rust_error = "skipped: circuit open after repeated Rust scorer failures"
+            else:
+                attempted = True
+                try:
+                    ranked = await self._score_with_rust(uncertainty, states, request)
+                    return ranked, uncertainty, info("rust", attempted=True), extra
+                except Exception as exc:
+                    rust_error = str(exc) or exc.__class__.__name__
+                    logger.warning("Rust scorer unavailable: %s", rust_error)
+            if self.raw["rust_scorer"].get("on_failure", "python") == "reject":
+                raise RustUnavailable(rust_error)
 
         ranked = [
             score_kv_aware(
@@ -280,7 +346,7 @@ class RoutingEngine:
             for s in states
         ]
         ranked.sort(key=lambda s: s.score, reverse=True)
-        return ranked, uncertainty, info("python", attempted=self.rust_enabled, error=rust_error), extra
+        return ranked, uncertainty, info("python", attempted=attempted, error=rust_error), extra
 
     # ----- request path ------------------------------------------------
     def _node_snapshot(self, states: list[NodeState]) -> list[dict[str, Any]]:
@@ -369,7 +435,13 @@ class RoutingEngine:
                 self._fail(trace, timeline, t0, "No healthy nodes available for routing", [], [])
                 raise RoutingFailure(503, "No healthy nodes available for routing", request_id, trace)
 
-            ranked, uncertainty, scoring, extra = await self.compute_ranked_scores(request, states, strategy)
+            try:
+                ranked, uncertainty, scoring, extra = await self.compute_ranked_scores(request, states, strategy)
+            except RustUnavailable as exc:
+                msg = f"Rust scorer unavailable and rust_scorer.on_failure=reject ({exc})"
+                mark("rejected", "rust scorer unavailable")
+                self._fail(trace, timeline, t0, msg, [], [])
+                raise RoutingFailure(503, msg, request_id, trace)
             trace.update(extra)
             mark("uncertainty_estimated", f"{uncertainty:.4f}")
             mark("candidates_scored", f"{scoring.scorer} scorer, {len(ranked)} candidates")
@@ -452,7 +524,7 @@ class RoutingEngine:
             mark("completed", f"served by {self.registry.specs[selected].name}")
             self.metrics.record_selection(selected)
             self.metrics.record_request(uncertainty=uncertainty, router_latency_ms=router_latency_ms, upstream_latency_ms=upstream_latency_ms)
-            self.metrics.record_routing(strategy, scoring.scorer, scoring.rust_attempted and scoring.scorer == "python")
+            self.metrics.record_routing(strategy, scoring.scorer, scoring.rust_error is not None)
 
             backend_kind = self.registry.specs[selected].backend
             trace.update(
@@ -494,7 +566,7 @@ class RoutingEngine:
     def _fail(self, trace, timeline, t0, message, tried, attempts, scoring: ScoringInfo | None = None) -> None:
         self.metrics.record_failed_request()
         if scoring is not None:
-            self.metrics.record_routing(trace["strategy"], scoring.scorer, scoring.rust_attempted and scoring.scorer == "python")
+            self.metrics.record_routing(trace["strategy"], scoring.scorer, scoring.rust_error is not None)
         trace.update(
             {
                 "status": "failed",

@@ -45,16 +45,22 @@ NODE_URLS = ["http://node1.test:8101", "http://node2.test:8102", "http://node3.t
 
 
 def build_stack(tmp_path, *, rust_url: str | None = None, rust_enabled: bool = False, node_overrides=None,
-                admin_token: str | None = None, extra: dict | None = None, backend: str = "mock"):
+                admin_token: str | None = None, extra: dict | None = None, backend: str = "mock",
+                api_token: str | None = None):
     """Return (app, transport, mock_apps) with deterministic mock nodes."""
-    os.environ.pop("KVROUTE_ADMIN_TOKEN", None)
+    for var in ("KVROUTE_ADMIN_TOKEN", "KVROUTE_API_TOKEN", "KVROUTE_ALLOWED_HOSTS", "KVROUTE_REQUIRE_AUTH",
+                "KVROUTE_TRUSTED_PROXIES", "KVROUTE_MAX_INFLIGHT", "KVROUTE_RUST_ON_FAILURE"):
+        os.environ.pop(var, None)
     if admin_token:
         os.environ["KVROUTE_ADMIN_TOKEN"] = admin_token
+    if api_token:
+        os.environ["KVROUTE_API_TOKEN"] = api_token
     overrides = {
         "nodes": [{"url": u, "name": f"node{i + 1}", "backend": backend} for i, u in enumerate(NODE_URLS)],
         "rust_scorer": {"enabled": rust_enabled, "url": rust_url or "http://127.0.0.1:1/score", "timeout_s": 1.0},
         "polling": {"interval_s": 1, "stale_after_s": 30, "degrade_duration_s": 15},
         "storage": {"db_path": str(tmp_path / "test.db")},
+        "security": {"allowed_hosts": ["router.test", "testserver", "localhost", "127.0.0.1"]},
         "benchmark": {"router_url": "http://router.test:8000", "max_requests": 200, "max_concurrency": 16},
         **(extra or {}),
     }

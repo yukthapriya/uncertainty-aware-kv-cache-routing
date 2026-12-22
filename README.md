@@ -20,7 +20,8 @@ KVRoute is a router for LLM inference clusters. It picks an inference node for e
 - [API](#api)
 - [Configuration](#configuration)
 - [vLLM backend](#vllm-backend)
-- [Failure simulation and safety](#failure-simulation-and-safety)
+- [Authentication and security](#authentication-and-security)
+- [Failure simulation](#failure-simulation)
 - [Benchmarks](#benchmarks)
 - [Testing](#testing)
 - [Repository layout](#repository-layout)
@@ -41,7 +42,19 @@ docker compose up --build
 | Console (nginx → router) | http://localhost:8080 |
 | Router API | http://localhost:8000 |
 
-The stack has six services: `frontend`, `router`, `rust-scorer`, and `mock-node-1/2/3`. Each one has a healthcheck, and the router starts only after the nodes and the scorer are healthy. You can change the published ports with `KVROUTE_UI_PORT` and `KVROUTE_API_PORT`. The mock nodes, which carry the failure-injection admin API, are reachable only on the internal compose network.
+The stack has six services: `frontend`, `router`, `rust-scorer`, and `mock-node-1/2/3`. Each one has a healthcheck, and the router starts only after the nodes and the scorer are healthy.
+
+- The published ports bind to **127.0.0.1 only** (`KVROUTE_BIND`). You can change them with `KVROUTE_UI_PORT` and `KVROUTE_API_PORT`.
+- The mock nodes (with their failure-injection admin API) and the Rust scorer are reachable only on the internal compose network.
+- Containers run as non-root users.
+- With no tokens configured, the stack runs in open local-development mode; the console says so on the Settings page. To require sign-in:
+
+```bash
+cp .env.example .env            # untracked; docker compose reads it automatically
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"   # once for each token
+# put the values in KVROUTE_API_TOKEN / KVROUTE_ADMIN_TOKEN in .env, then:
+docker compose up --build
+```
 
 ### Local (no Docker)
 
@@ -56,6 +69,8 @@ scripts/run_local.sh        # 3 mock nodes :8101-8103, Rust scorer :9000, router
 open http://localhost:8000  # the router serves the built console
 scripts/stop_local.sh
 ```
+
+This runs in open mode. To run locally with authentication, export the tokens first, for example `set -a; . ./.env; set +a; scripts/run_local.sh`.
 
 When `frontend/dist` exists, the router serves it and returns `index.html` for client-side routes. For frontend development with hot reload, run `cd frontend && npm run dev` and open http://localhost:5173. Vite proxies `/api`, `/generate`, `/health`, `/metrics` and `/ws` to `KVROUTE_API`, which defaults to `http://localhost:8000`.
 
@@ -135,8 +150,9 @@ The console has eight pages. All of them read from the router API and update ove
 | ![Playground](docs/screenshots/02-playground.png) | ![Failure lab](docs/screenshots/05-failure-lab.png) |
 | ![Routing intelligence](docs/screenshots/04-routing-intelligence.png) | ![Benchmarks](docs/screenshots/06-benchmarks.png) |
 | ![Topology](docs/screenshots/03-topology.png) | ![Request trace](docs/screenshots/07-request-trace.png) |
+| ![Sign-in](docs/screenshots/00-sign-in.png) | ![Settings](docs/screenshots/08-settings.png) |
 
-These screenshots come from the running application. The Playwright suite captures them with `SCREENSHOTS=1 npm run e2e`.
+These screenshots come from the running application with authentication enabled. The Playwright suite captures them with `SCREENSHOTS=1 E2E_API_TOKEN=… E2E_ADMIN_TOKEN=… npm run e2e`.
 
 **Live updates.** The browser connects to `/ws/events`. Every event carries a monotonically increasing `seq`.
 
@@ -184,11 +200,20 @@ The engine returns each term's signed contribution. The UI draws those values. I
 - `GET /health` reports the version, uptime and request count.
 - It has 4 unit tests (`cargo test`).
 
-The router uses Rust for `kv_aware` scoring when `rust_scorer.enabled` is true and the service is reachable. The router:
+The router uses Rust for `kv_aware` scoring when `rust_scorer.enabled` is true and the service is reachable.
 
-- runs a background health check against `/health`;
-- on any Rust error (connection refused, timeout, a non-2xx response, or a response whose node set doesn't match), scores the same request in Python;
-- records `scoring.scorer = "python"` and `rust_error` for that request.
+- **Hard timeout.** Each scoring call and each health check is bounded by `rust_scorer.timeout_s` (default 2 s), enforced with `asyncio.wait_for` around the HTTP call. A scorer that accepts the connection and never answers, or answers very slowly, cannot hold a request longer than that.
+- **Circuit breaker.**
+  - After `failure_threshold` consecutive failures (default 3), the router stops calling Rust for `cooldown_s` (default 10 s); those requests are scored in Python straight away.
+  - After the cooldown, one request tries Rust again. If it succeeds, or a background health check succeeds, the circuit closes. If it fails, the circuit opens again.
+- **Configurable fallback.** `rust_scorer.on_failure` (or `KVROUTE_RUST_ON_FAILURE`) can be:
+  - `python` (default): score the request in Python with the same formula;
+  - `reject`: return 503 when Rust can't score.
+- **Observable.**
+  - Each request records `scoring.scorer`, `rust_attempted` and `rust_error`. A skipped call shows as `rust_error: "skipped: circuit open …"`.
+  - `/api/rust/health` and the Settings page show the circuit state, consecutive failures, timeouts, skipped calls and fallback count.
+  - `rust.circuit_opened` and `rust.circuit_closed` events appear in the live feed.
+- **Not exposed.** The scorer has no authentication of its own. It listens on 127.0.0.1 by default (`RUST_SCORER_HOST`), and Docker keeps it on the internal network.
 
 The UI shows **"Scored in Rust"** only when `scoring.scorer == "rust"` for that request. The tests in `tests/test_rust_integration.py` launch the real Rust binary and check:
 
@@ -207,13 +232,15 @@ The original contracts are unchanged, with new fields only added:
 | Method | Path | Notes |
 |---|---|---|
 | POST | `/generate` | Body: `prompt` (1–32000 chars), `max_tokens` (1–8192), `temperature` (0–2), `routing_strategy?`, `session_id?`. The response adds `request_id`, `routing_strategy`, `scoring`, `attempts`, `fallback`, `router_latency_ms`, `upstream_latency_ms`, `backend`, `timeline` and `explanation`. Returns 503 when no node can serve. |
-| GET | `/health` | Router status, node counts, weights and `backend_mode`. |
+| GET | `/health` | Router status, node counts, weights and `backend_mode`. When authentication is enabled, unauthenticated callers get only `{"status":"ok","auth":"required"}`, for container healthchecks. |
 | GET | `/metrics/router` | Counters, averages and per-node selections. |
 
 Platform API:
 
 | Method | Path | |
 |---|---|---|
+| GET | `/api/auth/session` | **Public.** Whether authentication is enabled and the caller's role. |
+| POST | `/api/auth/ws-ticket` | One-time, 30-second ticket for `/ws/events?ticket=`. |
 | GET | `/api/overview` | Everything the overview page needs, in one call. |
 | GET | `/api/nodes`, `/api/nodes/{name\|url}` | Node state, stats, KV history and recent requests. |
 | GET | `/api/nodes/{id}/health`, `/api/nodes/{id}/metrics` | |
@@ -222,12 +249,12 @@ Platform API:
 | GET/DELETE | `/api/requests`, GET `/api/requests/{id}` | Filters: `strategy`, `node`, `status`, `source`, `since`, `q`, `limit`, `offset`. |
 | GET | `/api/rust/health` | Forces a health check. |
 | GET | `/api/events` | Recent events. |
-| WS | `/ws/events` | Live events. `?after=<seq>` replays. |
+| WS | `/ws/events` | Live events. `?after=<seq>` replays. `?ticket=` is required when authentication is enabled. |
 | GET/POST | `/api/benchmarks`, `/api/benchmarks/current`, `/api/benchmarks/{id}`, `/api/benchmarks/cancel`, `/api/benchmarks/workloads` | Only one run at a time; a second start returns 409. |
 | GET/PATCH | `/api/config` | Runtime-safe settings, validated. Secrets are never returned. |
 | GET/POST/PATCH | `/api/simulation`, `/api/simulation/nodes/{id}` (+ `/disable`, `/restore`, `/inject-failure`), `/api/simulation/reset`, `/api/simulation/burst` | Mock backend only. See below. |
 
-Every response has an `X-Request-ID` header. Logs are written as JSON lines.
+Every response has an `X-Request-ID` header. Logs are written as JSON lines; see [Authentication and security](#authentication-and-security) for what is protected.
 
 ---
 
@@ -243,7 +270,12 @@ Every response has an `X-Request-ID` header. Logs are written as JSON lines.
 | `KVROUTE_VLLM_MODEL` | Model name for `/v1/completions`. The default is the first one from `/v1/models`. |
 | `KVROUTE_RUST_SCORER_URL`, `KVROUTE_RUST_SCORER_ENABLED` | Rust scorer settings. |
 | `KVROUTE_SIMULATION_ENABLED` | Enables the failure-simulation endpoints. They are always off for non-mock backends. |
-| `KVROUTE_ADMIN_TOKEN` | If set, every mutating `/api/*` call needs an `X-Admin-Token` header. |
+| `KVROUTE_API_TOKEN`, `KVROUTE_ADMIN_TOKEN` | Bearer tokens (at least 16 characters, and different from each other). Setting either one enables authentication. `*_FILE` variants read the value from a file. |
+| `KVROUTE_REQUIRE_AUTH` | Refuse to start without a token. |
+| `KVROUTE_ALLOWED_HOSTS` | Host names the router answers to. Default `localhost,127.0.0.1,::1`; `*.example.com` wildcards are allowed; `*` disables the check. |
+| `KVROUTE_TRUSTED_PROXIES` | IPs, CIDRs or hostnames whose `X-Forwarded-For` header is trusted for client identification. |
+| `KVROUTE_MAX_INFLIGHT` | Concurrent `/generate` requests allowed before the router returns 429 (default 256). |
+| `KVROUTE_RUST_ON_FAILURE` | `python` (default) or `reject`. |
 | `MOCK_ADMIN_TOKEN` | Token for the mock nodes' `/admin/*` endpoints. |
 | `KVROUTE_DB_PATH` | SQLite file. |
 | `KVROUTE_SELF_URL` | URL the benchmark runner uses to call `/generate`. |
@@ -278,7 +310,76 @@ In vLLM mode the UI shows the model's real output without the mock notice, and t
 
 ---
 
-## Failure simulation and safety
+## Authentication and security
+
+### Model
+
+| Credential | Role | Can do |
+|---|---|---|
+| none, and no tokens configured | open local-dev mode | everything. The router logs a warning at startup and the Settings page shows one. Only use this on 127.0.0.1. |
+| `KVROUTE_API_TOKEN` | viewer | read every `/api/*` endpoint, `/metrics/router`, `/generate`, live events |
+| `KVROUTE_ADMIN_TOKEN` | admin | everything above, plus simulation, config changes, benchmarks, deleting history |
+
+Once either token is set, protection is **default-deny**:
+
+- Every `/api/*` path (except `/api/auth/session`), `/generate`, `/metrics/router` and `/ws/events` needs a valid token. That includes request history, which holds prompts and responses.
+- Anonymous or wrong tokens get **401**; a viewer token on an admin action gets **403**.
+- The test suite enumerates every route, so a newly added endpoint fails the tests unless it's protected or explicitly listed as public.
+
+**REST.** Send `Authorization: Bearer <token>`. `X-Admin-Token` is still accepted for backward compatibility. Tokens are compared in constant time (`hmac.compare_digest`).
+
+**WebSocket.** Browsers can't set headers on a WebSocket, so the console first calls `POST /api/auth/ws-ticket` (an authenticated request) and connects with `?ticket=`.
+
+- Tickets are random (256-bit), single-use, and expire after 30 s.
+- The router validates the ticket, the `Host` and the `Origin` **before** it accepts the socket. A rejected handshake gets HTTP 403 and never sees any data.
+
+**Browser.**
+
+- The console shows a sign-in screen when authentication is enabled.
+- The token is stored in `sessionStorage`: scoped to the tab, cleared when the tab closes, never written to cookies, `localStorage` or URLs.
+- Any 401 returns you to the sign-in screen.
+- The page is served with a strict Content-Security-Policy (`default-src 'self'`, no inline scripts), plus `X-Frame-Options: DENY`, `nosniff` and `Referrer-Policy: no-referrer`. API responses are `Cache-Control: no-store`.
+
+### Other protections
+
+- **DNS rebinding.** The router answers only for host names in `KVROUTE_ALLOWED_HOSTS` (default `localhost`, `127.0.0.1`, `::1`). Other `Host` headers get 400 on both HTTP and WebSocket. If you serve the console under a domain, add it.
+- **Cross-site requests.** Browser `POST`/`PUT`/`PATCH`/`DELETE` and WebSockets whose `Origin` host differs from the `Host` get 403. This defends against CSRF; it is **not** authentication.
+- **CORS** is off unless you set `KVROUTE_CORS_ORIGINS`. Then only those origins and the methods and headers the console needs are allowed, without credentials.
+- **Brute force.** After 20 failed authentication attempts per client per minute, further attempts get 429.
+  - The client is the TCP peer, unless the peer is in `KVROUTE_TRUSTED_PROXIES`; then it's the last `X-Forwarded-For` hop. Docker trusts the `frontend` nginx.
+  - Untrusted clients can't spoof `X-Forwarded-For`.
+- **Limits.**
+  - Request bodies over 1 MiB get 413 (also enforced by nginx).
+  - Concurrent `/generate` requests are capped (`KVROUTE_MAX_INFLIGHT`, default 256); over the cap, the router returns 429.
+  - Input fields are validated with bounds.
+  - There is **no per-user request-rate limit**; put a gateway in front for that.
+- **Secrets.**
+  - Tokens come only from environment variables or `*_FILE` files. `.env`, `*.token` and `secrets/` are git-ignored.
+  - `/api/config` reports only *whether* tokens are configured.
+  - Tokens shorter than 16 characters, or an API token identical to the admin token, stop the router from starting.
+- **Logs.**
+  - The router's access log records the path only, with no query string or body.
+  - `ticket=`/`token=` values are redacted, including in uvicorn's WebSocket handshake lines.
+  - nginx logs `$uri`, not the full request line.
+  - Failed authentication is logged as `auth_failed`, with the client address and no credential.
+  - Prompts are stored in SQLite (the request history), not in logs.
+- **API schema.** `/docs`, `/redoc` and `/openapi.json` are served only in open local-development mode. With authentication enabled they return 404. The router sends no `Server` banner.
+- **Proxy upstream.** The nginx container resolves `router` through Docker's DNS on each request, not once at startup. A recreated router container that comes back on a new IP is picked up within 5 s instead of leaving the console with 502s. The container is healthy only when nginx can reach the router.
+
+### Recommended settings outside localhost
+
+```bash
+KVROUTE_API_TOKEN=<random>       KVROUTE_ADMIN_TOKEN=<different random>
+KVROUTE_REQUIRE_AUTH=true        KVROUTE_SIMULATION_ENABLED=false
+KVROUTE_ALLOWED_HOSTS=kvroute.example.com
+KVROUTE_BIND=0.0.0.0             # only with the above set, and behind TLS
+```
+
+KVRoute does not terminate TLS. Put it behind a TLS-terminating proxy; bearer tokens over plain HTTP can be read by anyone on the network path.
+
+---
+
+## Failure simulation
 
 The Failure Lab changes the **real behaviour of the mock node processes** through their `/admin/state` and `/admin/reset` APIs. It can:
 
@@ -288,16 +389,9 @@ The Failure Lab changes the **real behaviour of the mock node processes** throug
 
 The router then discovers these changes the same way it would in production.
 
-Protections:
-
 - The simulation endpoints exist only when `simulation.enabled` is true **and** every node uses the mock backend. Otherwise they return 403.
-- If `KVROUTE_ADMIN_TOKEN` is set, mutating endpoints need `X-Admin-Token`. The console asks for the token and keeps it in `sessionStorage`. The server never sends a token to the browser.
-- In Docker, the mock nodes' admin ports are not published.
-
-- Cross-site requests are rejected. A browser `POST`/`PUT`/`PATCH`/`DELETE` or WebSocket whose `Origin` is on a different host than the router returns 403. Same host on another port (the Vite dev server, the nginx frontend) and origins listed in `KVROUTE_CORS_ORIGINS` are allowed. Requests without an `Origin` header (curl, services) are not affected. This does **not** protect against DNS rebinding; use `KVROUTE_ADMIN_TOKEN` for that.
-- Read endpoints (`/api/requests`, `/api/overview`, `/ws/events`) are not behind the admin token. They expose stored prompts (up to 4000 chars) and responses to anyone who can reach the router.
-
-**Public deployments:** set `KVROUTE_ADMIN_TOKEN` and `KVROUTE_SIMULATION_ENABLED=false`, and don't publish the mock nodes.
+- They require the admin role when authentication is enabled.
+- The mock nodes' own admin API takes an optional `MOCK_ADMIN_TOKEN`. In Docker it isn't published.
 
 ---
 
@@ -332,17 +426,19 @@ Against mock nodes the numbers measure **routing behaviour**: distribution, fall
 ## Testing
 
 ```bash
-# Backend: unit, API, WebSocket and real Rust-binary integration (59 tests)
+# Backend: unit, API, WebSocket and real Rust-binary integration (88 tests, including 29 security tests)
 .venv/bin/python -m pytest -q
 
 # Rust scorer unit tests (4)
 (cd rust_scorer && cargo test)
 
-# Frontend: component, API-client and LiveSocket tests (vitest + Testing Library; 15 tests)
+# Frontend: component, API-client, sign-in and LiveSocket tests (vitest + Testing Library; 20 tests)
 (cd frontend && npm test)
 
-# End-to-end against a running stack (Playwright + Chromium; 7 tests)
+# End-to-end against a running stack (Playwright + Chromium; 9 tests, one of which is skipped per mode)
 scripts/run_local.sh && (cd frontend && npm run build && npx playwright install chromium && npm run e2e)
+# against an authenticated stack (tokens come from the environment, never from files in the repo):
+E2E_API_TOKEN=$KVROUTE_API_TOKEN E2E_ADMIN_TOKEN=$KVROUTE_ADMIN_TOKEN npm run e2e
 ```
 
 The e2e suite covers:
@@ -356,6 +452,8 @@ The e2e suite covers:
 7. A benchmark run through the UI, checked against the API.
 8. Live metric updates without a reload.
 9. The request trace drawer.
+10. With tokens: anonymous API calls get 401; the console requires sign-in and rejects a wrong token; a viewer token works, including the ticketed WebSocket, but its admin actions are refused; sign-out works.
+11. Without tokens: open mode needs no sign-in and shows the warning.
 
 ---
 
@@ -398,8 +496,10 @@ docker-compose.yml    full mock stack;  docker-compose.vllm.yml  optional vLLM o
 - `prefix_affinity` is a hash heuristic for stickiness, not a measured prefix-cache hit. The uncertainty estimator is a lexical heuristic, not a model-based confidence.
 - State is per process: metrics and node stats are in memory and reset on restart, and traces and benchmarks are in a local SQLite file. Running several router replicas would need shared state, which is not implemented.
 - There is no streaming generation.
-- If the Rust scorer hangs instead of refusing connections, each KV-aware request waits up to `rust_scorer.timeout_s` (2 s) before scoring in Python. There is no circuit breaker.
+- While the Rust circuit breaker is still closed, each KV-aware request can wait up to `rust_scorer.timeout_s` (2 s) before scoring in Python. With the default threshold of 3, that's at most 3 slow requests before the router stops calling Rust for the cooldown.
 - `fallbacks_total` keeps the original meaning: one count per failed forward attempt. `fallback_requests` counts requests where a failed attempt was followed by another candidate, on both the success and failure paths.
 - Live events: the browser resyncs when the router restarts. Events older than the 500-event ring buffer can't be replayed after a long disconnect; the page refreshes its snapshot on reconnect instead. `/generate` returns the full response.
-- The router has no authentication of its own beyond the optional admin token on mutating endpoints. Put it behind your own gateway if you expose it.
+- **Security has been tested but not audited.** The protections above are covered by automated tests (see Testing). There has been no external review or penetration test, and KVRoute should not be considered production-ready.
+- There is no TLS, no per-user rate limit, no token rotation without a restart, and no per-user accounts or audit trail. There are two shared tokens.
+- Brute-force limits, WebSocket tickets and metrics are kept in memory per process.
 - Benchmarks run inside the router process, so on one machine they compete with it for CPU. Results compare strategies; they don't measure capacity.

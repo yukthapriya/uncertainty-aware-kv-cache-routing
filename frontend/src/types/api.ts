@@ -241,6 +241,11 @@ export interface RustStatus {
   calls_failed: number
   last_call_ts: number | null
   last_call_ms: number | null
+  circuit?: 'closed' | 'open' | 'half_open'
+  circuit_open_until_ts?: number | null
+  consecutive_failures?: number
+  skipped_calls?: number
+  timeouts?: number
 }
 
 export interface TimeBucket {
@@ -346,10 +351,24 @@ export interface SystemConfig {
   backend_mode: string
   simulation_enabled: boolean
   admin_token_required: boolean
+  auth?: {
+    enabled: boolean
+    api_token_configured: boolean
+    admin_token_configured: boolean
+    require_auth: boolean
+    allowed_hosts: string[]
+    max_inflight_generate: number
+  }
   router: { default_strategy: Strategy; max_active_requests: number; generate_path: string }
   weights: Weights
   polling: { interval_s: number; stale_after_s: number; degrade_duration_s: number; metrics_timeout_s: number }
-  timeouts: { forward_request_timeout_s: number; rust_scorer_timeout_s: number }
+  timeouts: {
+    forward_request_timeout_s: number
+    rust_scorer_timeout_s: number
+    rust_failure_threshold?: number
+    rust_cooldown_s?: number
+    rust_on_failure?: 'python' | 'reject'
+  }
   rust_scorer: RustStatus
   uncertainty_estimator: { type?: string; params?: Record<string, number> }
   nodes: { name: string; url: string; backend: string; model: string | null }[]

@@ -31,18 +31,29 @@ export class ApiError extends Error {
 }
 
 const BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? ''
-const TOKEN_KEY = 'kvroute.adminToken'
+/**
+ * The access token (API or admin) lives in sessionStorage: it is scoped to this
+ * tab, cleared when the tab closes, and never written to localStorage, cookies
+ * or URLs. The router never sends a token to the browser.
+ */
+const TOKEN_KEY = 'kvroute.token'
+export const UNAUTHORIZED_EVENT = 'kvroute:unauthorized'
 
-export function getAdminToken(): string | null {
+export function getToken(): string | null {
   try {
     return sessionStorage.getItem(TOKEN_KEY)
   } catch {
     return null
   }
 }
-export function setAdminToken(token: string | null) {
-  if (token) sessionStorage.setItem(TOKEN_KEY, token)
-  else sessionStorage.removeItem(TOKEN_KEY)
+export function setToken(token: string | null) {
+  try {
+    if (token) sessionStorage.setItem(TOKEN_KEY, token)
+    else sessionStorage.removeItem(TOKEN_KEY)
+    sessionStorage.removeItem('kvroute.adminToken') // legacy key
+  } catch {
+    /* storage unavailable */
+  }
 }
 
 function describe(body: unknown, fallback: string): { message: string; requestId?: string } {
@@ -64,8 +75,8 @@ function describe(body: unknown, fallback: string): { message: string; requestId
 export async function request<T>(path: string, init: RequestInit & { json?: unknown; signal?: AbortSignal } = {}): Promise<T> {
   const headers = new Headers(init.headers)
   if (init.json !== undefined) headers.set('content-type', 'application/json')
-  const token = getAdminToken()
-  if (token) headers.set('X-Admin-Token', token)
+  const token = getToken()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
   let res: Response
   try {
     res = await fetch(BASE + path, {
@@ -85,12 +96,21 @@ export async function request<T>(path: string, init: RequestInit & { json?: unkn
   }
   if (!res.ok) {
     const { message, requestId } = describe(body, `HTTP ${res.status}`)
+    if (res.status === 401) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT))
     throw new ApiError(res.status, message, body, requestId)
   }
   return body as T
 }
 
+export interface AuthSession {
+  auth_enabled: boolean
+  authenticated: boolean
+  role: 'viewer' | 'admin' | null
+}
+
 export const api = {
+  session: () => request<AuthSession>('/api/auth/session'),
+  wsTicket: () => request<{ ticket: string; expires_in_s: number }>('/api/auth/ws-ticket', { method: 'POST' }),
   overview: (signal?: AbortSignal) => request<Overview>('/api/overview', { signal }),
   nodes: () => request<{ nodes: NodeInfo[]; last_poll_ts: number | null }>('/api/nodes'),
   node: (id: string) => request<NodeDetail>(`/api/nodes/${encodeURIComponent(id)}`),

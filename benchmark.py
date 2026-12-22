@@ -11,6 +11,7 @@ nodes they measure routing behaviour, not model inference performance.
 from __future__ import annotations
 
 import argparse
+import os
 import asyncio
 import json
 
@@ -19,6 +20,17 @@ import httpx
 from kv_router.benchmarking import WORKLOADS, run_strategy
 
 STRATEGIES = ["kv_aware", "least_loaded", "round_robin"]
+
+
+def auth_headers(args: argparse.Namespace) -> dict[str, str]:
+    """Bearer token from --token-file or KVROUTE_API_TOKEN (never a CLI argument,
+    which would be visible in the process list and shell history)."""
+    token = None
+    if args.token_file:
+        with open(args.token_file, encoding="utf-8") as f:
+            token = f.read().strip()
+    token = token or os.getenv("KVROUTE_API_TOKEN") or os.getenv("KVROUTE_ADMIN_TOKEN")
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 async def main_async(args: argparse.Namespace) -> None:
@@ -33,7 +45,7 @@ async def main_async(args: argparse.Namespace) -> None:
 
             result = await run_strategy(
                 client, args.router, strategy, args.requests, args.concurrency, args.workload, progress,
-                headers={"X-KVRoute-Source": "benchmark"},
+                headers={**auth_headers(args), "X-KVRoute-Source": "benchmark"},
             )
             print(f"\n=== Summary strategy={strategy} ===")
             for key in (
@@ -57,6 +69,7 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--workload", choices=sorted(WORKLOADS), default="default")
     parser.add_argument("--strategies", nargs="+", choices=STRATEGIES, default=STRATEGIES)
+    parser.add_argument("--token-file", help="file containing the API token (default: $KVROUTE_API_TOKEN)")
     parser.add_argument("-v", "--verbose", action="store_true")
     asyncio.run(main_async(parser.parse_args()))
 

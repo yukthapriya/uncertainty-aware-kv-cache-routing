@@ -15,7 +15,6 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -28,13 +27,17 @@ from kv_router.backends import build_backends
 from kv_router.bench_manager import BenchmarkBusy, BenchmarkConfig, BenchmarkManager
 from kv_router.benchmarking import WORKLOADS
 from kv_router.config import AppConfig, load_config
-from kv_router.engine import RoutingEngine, RoutingFailure
+from kv_router.engine import RoutingEngine, RoutingFailure, RustUnavailable
 from kv_router.events import EventBus
 from kv_router.logging_utils import configure_logging
 from kv_router.metrics import RouterMetrics
 from kv_router.models import GenerateRequest, GenerateResponse, RoutingStrategy, RoutingWeights
 from kv_router.node_registry import NodeRegistry
 from kv_router.simulation import BurstRequest, NodeBehaviourPatch, SimulationController, SimulationDisabled
+from kv_router.security import (
+    Authenticator, ClientIdentifier, FailureLimiter, Role, cross_site, host_allowed, install_log_redaction,
+    token_from_headers,
+)
 from kv_router.store import Store
 from kv_router.uncertainty import build_uncertainty_estimator
 
@@ -44,6 +47,7 @@ logger = logging.getLogger("kv_router")
 
 ROUTING_EVENT_TYPES = {
     "request.completed", "request.failed", "request.fallback", "node.health_changed", "rust.status_changed",
+    "rust.circuit_opened", "rust.circuit_closed",
     "simulation.node_updated", "simulation.reset", "simulation.burst_completed", "benchmark.started",
     "benchmark.completed", "config.updated",
 }
@@ -105,13 +109,28 @@ def create_app(
     benchmarks = BenchmarkManager(
         store, events, cfg.self_url, cfg.backend_mode, simulation, raw.get("benchmark", {}), transport=transport
     )
+    sec = cfg.security
+    install_log_redaction()
+    auth = Authenticator(sec)
+    limiter = FailureLimiter(sec.auth_failure_limit, sec.auth_failure_window_s)
+    clients = ClientIdentifier(sec.trusted_proxies)
+    # The benchmark runner calls this router's own /generate over HTTP.
+    benchmarks.request_headers = {"Authorization": f"Bearer {auth.internal_token}"}
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
         if start_background:
             await registry.start()
             await engine.start()
-        logger.info("KVRoute router started", extra={"fields": {"nodes": [n.url for n in cfg.nodes], "backend": cfg.backend_mode}})
+        logger.info("KVRoute router started", extra={"fields": {
+            "nodes": [n.url for n in cfg.nodes], "backend": cfg.backend_mode,
+            "auth": "enabled" if auth.enabled else "disabled", "allowed_hosts": sec.allowed_hosts,
+        }})
+        if not auth.enabled:
+            logger.warning(
+                "Authentication is DISABLED (no KVROUTE_API_TOKEN / KVROUTE_ADMIN_TOKEN). Anyone who can reach this "
+                "router can read request history and run admin actions. Only use this on localhost."
+            )
         try:
             yield
         finally:
@@ -121,7 +140,10 @@ def create_app(
             await client.aclose()
             store.close()
 
-    app = FastAPI(title="KVRoute — Uncertainty-Aware Inference Router", version="2.0.0", lifespan=lifespan)
+    # The interactive docs and the OpenAPI schema describe every endpoint and
+    # cannot send a bearer token, so they are only served in open local mode.
+    docs = {} if not auth.enabled else {"docs_url": None, "redoc_url": None, "openapi_url": None}
+    app = FastAPI(title="KVRoute — Uncertainty-Aware Inference Router", version="2.0.0", lifespan=lifespan, **docs)
     app.state.config = cfg
     app.state.engine = engine
     app.state.registry = registry
@@ -130,52 +152,110 @@ def create_app(
     app.state.store = store
     app.state.simulation = simulation
     app.state.benchmarks = benchmarks
+    app.state.auth = auth
+    app.state.auth_limiter = limiter
 
     if cfg.cors_origins:
-        app.add_middleware(CORSMiddleware, allow_origins=cfg.cors_origins, allow_methods=["*"], allow_headers=["*"])
+        app.add_middleware(
+            CORSMiddleware, allow_origins=cfg.cors_origins, allow_credentials=False,
+            allow_methods=["GET", "POST", "PATCH", "DELETE"],
+            allow_headers=["Authorization", "Content-Type", "X-Admin-Token", "X-KVRoute-Source"],
+        )
 
     allowed_origins = set(cfg.cors_origins)
+    public_api = {"/api/auth/session"}
+    inflight = {"generate": 0}
 
-    def cross_site(headers) -> bool:
-        """True when a browser sent this request from a page on another host.
+    def is_protected(path: str) -> bool:
+        return path in ("/generate", "/metrics/router") or (path.startswith("/api/") and path not in public_api)
 
-        Hostnames are compared without ports, so the Vite dev server and the
-        nginx frontend (same host, different port) keep working. Origins listed
-        in KVROUTE_CORS_ORIGINS are always allowed.
-        """
-        origin = headers.get("origin")
-        if not origin or origin in allowed_origins:
-            return False
-        host = (headers.get("host") or "").rsplit(":", 1)[0].strip("[]").lower()
-        return (urlsplit(origin).hostname or "").lower() != host
+    def security_headers(response, path: str) -> None:
+        h = response.headers
+        h.setdefault("X-Content-Type-Options", "nosniff")
+        h.setdefault("Referrer-Policy", "no-referrer")
+        h.setdefault("X-Frame-Options", "DENY")
+        h.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "font-src 'self' data:; connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; "
+            "frame-ancestors 'none'; form-action 'self'",
+        )
+        if is_protected(path) or path == "/api/auth/session":
+            h.setdefault("Cache-Control", "no-store")
 
     @app.middleware("http")
     async def request_context(request: Request, call_next):
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and cross_site(request.headers):
-            # Blocks cross-site form/fetch "simple" requests (CSRF) against
-            # /generate, simulation and benchmark endpoints.
-            return JSONResponse(status_code=403, content={"detail": {"message": "cross-origin request rejected"}})
         # The request id is always server-generated: it is the primary key of the
         # stored trace, so a client-supplied value must not be able to overwrite one.
         rid = str(uuid.uuid4())
         client_rid = (request.headers.get("x-request-id") or "")[:128] or None
         request.state.request_id = rid
+        request.state.role = None
         started = time.perf_counter()
-        response = await call_next(request)
-        response.headers["X-Request-ID"] = rid
-        if not request.url.path.startswith("/assets"):
-            logger.info(
-                "http_request",
-                extra={"fields": {
-                    "request_id": rid, "client_request_id": client_rid, "method": request.method, "path": request.url.path,
-                    "status": response.status_code, "duration_ms": round((time.perf_counter() - started) * 1000, 3),
-                }},
-            )
-        return response
+        # The routed path (scope["path"]), not request.url.path: request.url is
+        # rebuilt from the Host header and can disagree with what was routed
+        # (PYSEC-2026-161 / PYSEC-2026-248). Auth decisions must use the routed path.
+        path = request.scope.get("path") or "/"
+        client = clients.client_ip(request.client.host if request.client else None, request.headers)
 
-    def require_admin(x_admin_token: str | None = Header(default=None)) -> None:
-        if cfg.admin_token and not hmac.compare_digest((x_admin_token or "").encode(), cfg.admin_token.encode()):
-            raise HTTPException(status_code=401, detail={"message": "admin token required for this action"})
+        def finish(response):
+            response.headers["X-Request-ID"] = rid
+            security_headers(response, path)
+            if not path.startswith("/assets"):
+                # Path only: query strings (e.g. WebSocket tickets) and bodies are never logged.
+                logger.info("http_request", extra={"fields": {
+                    "request_id": rid, "client_request_id": client_rid, "method": request.method, "path": path,
+                    "status": response.status_code, "client": client,
+                    "duration_ms": round((time.perf_counter() - started) * 1000, 3),
+                }})
+            return response
+
+        def reject(status: int, message: str, headers: dict[str, str] | None = None):
+            return finish(JSONResponse(status_code=status, content={"detail": {"message": message, "request_id": rid}},
+                                       headers=headers))
+
+        # 1. DNS-rebinding protection: only answer for configured host names.
+        if not host_allowed(request.headers.get("host"), sec.allowed_hosts):
+            return reject(400, "host not allowed")
+        # 2. Cross-site browser requests (CSRF). Not authentication.
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and cross_site(request.headers, allowed_origins):
+            return reject(403, "cross-origin request rejected")
+        # 3. Body size.
+        try:
+            if int(request.headers.get("content-length") or 0) > sec.max_body_bytes:
+                return reject(413, "request body too large")
+        except ValueError:
+            return reject(400, "invalid content-length")
+        # 4. Authentication.
+        token = token_from_headers(request.headers)
+        if auth.enabled:
+            if token and (is_protected(path) or path in public_api) and limiter.blocked(client):
+                return reject(429, "too many failed authentication attempts", {"Retry-After": str(int(sec.auth_failure_window_s))})
+            role = auth.role_for(token)
+            if token and role is None:
+                limiter.record(client)
+                logger.warning("auth_failed", extra={"fields": {"request_id": rid, "path": path, "client": client}})
+            if is_protected(path) and role is None:
+                return reject(401, "authentication required", {"WWW-Authenticate": "Bearer"})
+        else:
+            role = Role.ADMIN  # open local-development mode
+        request.state.role = role
+        # 5. Load shedding on /generate.
+        counted = request.method == "POST" and path == "/generate"
+        if counted:
+            if inflight["generate"] >= sec.max_inflight_generate:
+                return reject(429, "too many concurrent generate requests", {"Retry-After": "1"})
+            inflight["generate"] += 1
+        try:
+            response = await call_next(request)
+        finally:
+            if counted:
+                inflight["generate"] -= 1
+        return finish(response)
+
+    def require_admin(request: Request) -> None:
+        if auth.enabled and request.state.role != Role.ADMIN:
+            raise HTTPException(status_code=403, detail={"message": "admin token required for this action"})
 
     def node_by_id(node_id: str) -> str:
         for url, spec in registry.specs.items():
@@ -190,7 +270,10 @@ def create_app(
     # Original endpoints (contracts preserved)
     # ================================================================
     @app.get("/health")
-    async def health():
+    async def health(request: Request):
+        if auth.enabled and request.state.role is None:
+            # Liveness only for unauthenticated callers (container healthchecks).
+            return {"status": "ok", "auth": "required"}
         states = registry.get_states()
         return {
             "status": "ok",
@@ -261,6 +344,17 @@ def create_app(
             "last_event_seq": events.last_seq,
         }
 
+    # ----- auth ----------------------------------------------------------
+    @app.get("/api/auth/session")
+    async def auth_session(request: Request):
+        role = request.state.role
+        return {"auth_enabled": auth.enabled, "authenticated": role is not None,
+                "role": role.name.lower() if role is not None else None}
+
+    @app.post("/api/auth/ws-ticket")
+    async def ws_ticket(request: Request):
+        return {"ticket": auth.issue_ticket(request.state.role), "expires_in_s": sec.ws_ticket_ttl_s}
+
     @app.get("/api/overview")
     async def overview():
         return overview_payload()
@@ -308,7 +402,10 @@ def create_app(
     # ----- routing ----------------------------------------------------
     @app.post("/api/routing/preview")
     async def routing_preview(request: GenerateRequest):
-        return await engine.preview(request)
+        try:
+            return await engine.preview(request)
+        except RustUnavailable as exc:
+            raise HTTPException(status_code=503, detail={"message": f"Rust scorer unavailable and fallback disabled ({exc})"})
 
     @app.get("/api/routing/decisions")
     async def routing_decisions(limit: int = Query(20, ge=1, le=100), strategy: RoutingStrategy | None = None):
@@ -455,7 +552,15 @@ def create_app(
         return {
             "backend_mode": cfg.backend_mode,
             "simulation_enabled": simulation.enabled,
-            "admin_token_required": bool(cfg.admin_token),
+            "admin_token_required": auth.enabled,
+            "auth": {
+                "enabled": auth.enabled,
+                "api_token_configured": bool(sec.api_token),
+                "admin_token_configured": bool(sec.admin_token),
+                "require_auth": sec.require_auth,
+                "allowed_hosts": sec.allowed_hosts,
+                "max_inflight_generate": sec.max_inflight_generate,
+            },
             "router": {
                 "default_strategy": raw["router"]["default_strategy"],
                 "max_active_requests": raw["router"]["max_active_requests"],
@@ -471,6 +576,9 @@ def create_app(
             "timeouts": {
                 "forward_request_timeout_s": raw["timeouts"]["forward_request_timeout_s"],
                 "rust_scorer_timeout_s": rust.get("timeout_s"),
+                "rust_failure_threshold": rust.get("failure_threshold"),
+                "rust_cooldown_s": rust.get("cooldown_s"),
+                "rust_on_failure": rust.get("on_failure"),
             },
             "rust_scorer": engine.rust.as_dict(engine.rust_enabled, rust.get("url")),
             "uncertainty_estimator": raw.get("uncertainty_estimator", {}),
@@ -525,8 +633,14 @@ def create_app(
     # WebSocket
     # ================================================================
     @app.websocket("/ws/events")
-    async def ws_events(ws: WebSocket, after: int = 0):
-        if cross_site(ws.headers):
+    async def ws_events(ws: WebSocket, after: int = 0, ticket: str | None = None):
+        # Every check happens BEFORE accept(): a rejected handshake gets HTTP 403
+        # and the client never receives a byte of event data.
+        if not host_allowed(ws.headers.get("host"), sec.allowed_hosts) or cross_site(ws.headers, allowed_origins):
+            await ws.close(code=1008)
+            return
+        if auth.enabled and auth.consume_ticket(ticket) is None:
+            logger.warning("ws_auth_failed", extra={"fields": {"client": ws.client.host if ws.client else None}})
             await ws.close(code=1008)
             return
         await ws.accept()

@@ -1,4 +1,7 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+import { AuthGate } from '../components/AuthGate'
+import { ToastProvider } from '../components/Toast'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Shell } from '../App'
@@ -188,7 +191,7 @@ describe('live socket', () => {
     }
     const got: LiveEvent[] = []
     const states: string[] = []
-    const s = new LiveSocket({ url: undefined, onEvent: (e) => got.push(e), onState: (st) => states.push(st), WebSocketImpl: FakeWS as unknown as typeof WebSocket })
+    const s = new LiveSocket({ url: 'ws://x/ws/events', onEvent: (e) => got.push(e), onState: (st) => states.push(st), WebSocketImpl: FakeWS as unknown as typeof WebSocket })
     s.start()
     const ws = sockets[0]
     ws.onopen!()
@@ -211,6 +214,93 @@ describe('live socket', () => {
     ws2.onmessage!({ data: JSON.stringify({ type: 'hello', seq: 2, ts: 0, data: {} }) })
     ws2.onmessage!({ data: JSON.stringify({ type: 'after-restart', seq: 3, ts: 0, data: {} }) })
     expect(got.map((e) => e.type)).toEqual(['hello', 'a', 'c', 'hello', 'after-restart'])
+    s.stop()
+  })
+})
+
+describe('authentication', () => {
+  const GOOD = 'viewer-token-0123456789abcdef'
+  const sessionRoute = (_u: string, init?: RequestInit) => {
+    const auth = new Headers(init?.headers).get('Authorization')
+    const ok = auth === `Bearer ${GOOD}`
+    return { auth_enabled: true, authenticated: ok, role: ok ? 'viewer' : null }
+  }
+  afterEach(() => sessionStorage.clear())
+
+  it('shows the sign-in screen and hides the console until a token is accepted', async () => {
+    const { calls } = mockFetch({ '/api/auth/session': sessionRoute })
+    render(<MemoryRouter><ToastProvider><AuthGate><div>console content</div></AuthGate></ToastProvider></MemoryRouter>)
+    expect(await screen.findByTestId('signin-form')).toBeInTheDocument()
+    expect(screen.queryByText('console content')).not.toBeInTheDocument()
+    await userEvent.type(screen.getByTestId('signin-token'), GOOD)
+    await userEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+    expect(await screen.findByText('console content')).toBeInTheDocument()
+    expect(new Headers(calls.at(-1)!.init!.headers).get('Authorization')).toBe(`Bearer ${GOOD}`)
+    expect(sessionStorage.getItem('kvroute.token')).toBe(GOOD)
+    expect(localStorage.getItem('kvroute.token')).toBeNull()
+  })
+
+  it('rejects a wrong token and does not keep it', async () => {
+    mockFetch({ '/api/auth/session': sessionRoute })
+    render(<MemoryRouter><ToastProvider><AuthGate><div>console content</div></AuthGate></ToastProvider></MemoryRouter>)
+    await userEvent.type(await screen.findByTestId('signin-token'), 'wrong-token-wrong-token')
+    await userEvent.click(screen.getByRole('button', { name: 'Sign in' }))
+    expect(await screen.findByTestId('signin-error')).toHaveTextContent('Token not accepted')
+    expect(sessionStorage.getItem('kvroute.token')).toBeNull()
+    expect(screen.queryByText('console content')).not.toBeInTheDocument()
+  })
+
+  it('returns to the sign-in screen when the API answers 401', async () => {
+    sessionStorage.setItem('kvroute.token', GOOD)
+    let valid = true
+    mockFetch({
+      '/api/auth/session': () => ({ auth_enabled: true, authenticated: valid, role: valid ? 'viewer' : null }),
+      '/api/overview': () => new Response(JSON.stringify({ detail: { message: 'authentication required' } }), { status: 401 }),
+    })
+    render(<MemoryRouter><ToastProvider><AuthGate><div>console content</div></AuthGate></ToastProvider></MemoryRouter>)
+    expect(await screen.findByText('console content')).toBeInTheDocument()
+    valid = false // token revoked server-side
+    await api.overview().catch(() => {})
+    expect(await screen.findByTestId('signin-form')).toBeInTheDocument()
+  })
+
+  it('renders the console directly when authentication is disabled', async () => {
+    mockFetch({ '/api/auth/session': { auth_enabled: false, authenticated: true, role: 'admin' } })
+    render(<MemoryRouter><ToastProvider><AuthGate><div>console content</div></AuthGate></ToastProvider></MemoryRouter>)
+    expect(await screen.findByText('console content')).toBeInTheDocument()
+  })
+
+  it('LiveSocket fetches a fresh ticket for every connection attempt', async () => {
+    vi.useFakeTimers()
+    const urls: string[] = []
+    class FakeWS {
+      onopen: (() => void) | null = null
+      onmessage: ((m: { data: string }) => void) | null = null
+      onclose: (() => void) | null = null
+      onerror: (() => void) | null = null
+      constructor(url: string) {
+        urls.push(url)
+      }
+      close() {
+        this.onclose?.()
+      }
+    }
+    let n = 0
+    const getTicket = vi.fn(async () => `t${++n}`)
+    const s = new LiveSocket({ url: 'ws://x/ws/events', onEvent: () => {}, onState: () => {}, getTicket, WebSocketImpl: FakeWS as unknown as typeof WebSocket })
+    s.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(urls[0]).toBe('ws://x/ws/events?ticket=t1')
+    ;(s as unknown as { ws: FakeWS }).ws.close()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(urls[1]).toBe('ws://x/ws/events?ticket=t2')
+    // ticket request fails (e.g. 401): no socket is opened, it backs off and retries
+    getTicket.mockRejectedValueOnce(new Error('401'))
+    ;(s as unknown as { ws: FakeWS }).ws.close()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(urls).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(urls).toHaveLength(3)
     s.stop()
   })
 })

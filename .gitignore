@@ -23,3 +23,10 @@ frontend/dist/
 frontend/test-results/
 frontend/playwright-report/
 .pytest_cache/
+
+# local secrets
+.env
+.env.*
+!.env.example
+*.token
+secrets/

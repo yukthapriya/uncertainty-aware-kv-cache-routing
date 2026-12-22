@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from 'framer-motion'
 import { useEffect, useState } from 'react'
 import { BrowserRouter, Link, Route, Routes, useLocation } from 'react-router-dom'
+import { AuthGate } from './components/AuthGate'
 import { Sidebar } from './components/Sidebar'
 import { ToastProvider } from './components/Toast'
 import { Topbar } from './components/Topbar'
@@ -75,9 +76,11 @@ export default function App() {
   return (
     <BrowserRouter>
       <ToastProvider>
-        <LiveProvider>
-          <Shell />
-        </LiveProvider>
+        <AuthGate>
+          <LiveProvider>
+            <Shell />
+          </LiveProvider>
+        </AuthGate>
       </ToastProvider>
     </BrowserRouter>
   )

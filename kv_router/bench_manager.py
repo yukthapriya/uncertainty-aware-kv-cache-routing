@@ -63,6 +63,7 @@ class BenchmarkManager:
     ) -> None:
         self.store = store
         self.events = events
+        self.request_headers: dict[str, str] = {}
         self.router_url = router_url
         self.backend_mode = backend_mode
         self.simulation = simulation
@@ -163,7 +164,7 @@ class BenchmarkManager:
 
                     res = await run_strategy(
                         client, self.router_url, strategy, cfg.requests, cfg.concurrency, cfg.workload, progress,
-                        headers={"X-KVRoute-Source": "benchmark"}, cancel=self._cancel,
+                        headers={**self.request_headers, "X-KVRoute-Source": "benchmark"}, cancel=self._cancel,
                     )
                     res.pop("records", None)
                     results[strategy] = res

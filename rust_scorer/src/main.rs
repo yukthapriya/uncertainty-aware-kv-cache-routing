@@ -67,6 +67,9 @@ struct AppState {
     requests: AtomicU64,
 }
 
+// Not f64::clamp: that returns NaN for NaN input, while max/min maps NaN to
+// 0.0, which keeps a malformed metric from poisoning the score.
+#[allow(clippy::manual_clamp)]
 fn clamp01(value: f64) -> f64 {
     value.max(0.0).min(1.0)
 }
@@ -167,7 +170,11 @@ async fn health(state: web::Data<AppState>) -> impl Responder {
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let port: u16 = std::env::var("RUST_SCORER_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(9000);
-    println!("Rust scorer listening on 0.0.0.0:{port}");
+    // Loopback by default: the scorer has no authentication and is only meant
+    // to be reached by the router. Docker sets RUST_SCORER_HOST=0.0.0.0 on an
+    // internal network without publishing the port.
+    let host = std::env::var("RUST_SCORER_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    println!("Rust scorer listening on {host}:{port}");
 
     let state = web::Data::new(AppState { started: Instant::now(), requests: AtomicU64::new(0) });
     HttpServer::new(move || {
@@ -181,7 +188,8 @@ async fn main() -> std::io::Result<()> {
             .service(health)
     })
     .shutdown_timeout(2)
-    .bind(("0.0.0.0", port))?
+    .client_request_timeout(std::time::Duration::from_secs(5))
+    .bind((host.as_str(), port))?
     .run()
     .await
 }
