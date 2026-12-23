@@ -1,0 +1,20 @@
+# OPTIONAL: route to real vLLM workers instead of mock nodes.
+# Not part of the default stack. Requires running vLLM OpenAI-compatible
+# servers (GPU) reachable from the router, e.g.
+#   vllm serve Qwen/Qwen2.5-0.5B-Instruct --port 8001
+#
+#   VLLM_NODES=w1=http://host.docker.internal:8001,w2=http://host.docker.internal:8002 \
+#   docker compose -f docker-compose.yml -f docker-compose.vllm.yml up --build router rust-scorer frontend
+#
+# Simulation (failure injection) is automatically disabled for vLLM nodes.
+services:
+  router:
+    environment:
+      KVROUTE_NODES: ${VLLM_NODES:?set VLLM_NODES=name=url,name=url}
+      KVROUTE_BACKEND: vllm
+      KVROUTE_VLLM_MODEL: ${VLLM_MODEL:-}
+      KVROUTE_SIMULATION_ENABLED: "false"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on: !override
+      rust-scorer: { condition: service_healthy }

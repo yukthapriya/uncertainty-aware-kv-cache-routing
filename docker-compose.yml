@@ -1,48 +1,115 @@
-version: "3.9"
+# KVRoute — full stack with mock inference nodes (no LLM required).
+#   docker compose up --build
+#   UI:  http://localhost:${KVROUTE_UI_PORT:-8080}
+#   API: http://localhost:${KVROUTE_API_PORT:-8000}
+#
+# Security defaults:
+#  * Published ports bind to 127.0.0.1 only (KVROUTE_BIND). Setting
+#    KVROUTE_BIND=0.0.0.0 exposes the stack to your network: set tokens first.
+#  * Authentication is enabled when KVROUTE_API_TOKEN and/or KVROUTE_ADMIN_TOKEN
+#    are set (e.g. in an untracked .env file). See README "Authentication".
+#  * Mock nodes and the Rust scorer are only reachable on the internal network.
+
+x-mock-node: &mock-node
+  build: .
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "python", "-c", "import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:'+os.environ['PORT']+'/metrics',timeout=2)"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
 
 services:
-  router:
-    build: .
-    container_name: kv-router
-    ports:
-      - "8000:8000"
-    depends_on:
-      - mock-node-1
-      - mock-node-2
-      - mock-node-3
-
   mock-node-1:
-    build: .
+    <<: *mock-node
     container_name: mock-node-1
     command: uvicorn mock_node:app --host 0.0.0.0 --port 8101
     environment:
+      PORT: "8101"
       NODE_NAME: node1
       FAILURE_RATE: "0.0"
       KV_USED_MB_BASE: "1200"
       ACTIVE_REQUESTS_BASE: "2"
-    ports:
-      - "8101:8101"
+      MOCK_ADMIN_TOKEN: ${MOCK_ADMIN_TOKEN:-}
 
   mock-node-2:
-    build: .
+    <<: *mock-node
     container_name: mock-node-2
     command: uvicorn mock_node:app --host 0.0.0.0 --port 8102
     environment:
+      PORT: "8102"
       NODE_NAME: node2
       FAILURE_RATE: "0.3"
       KV_USED_MB_BASE: "2200"
       ACTIVE_REQUESTS_BASE: "4"
-    ports:
-      - "8102:8102"
+      MOCK_ADMIN_TOKEN: ${MOCK_ADMIN_TOKEN:-}
 
   mock-node-3:
-    build: .
+    <<: *mock-node
     container_name: mock-node-3
     command: uvicorn mock_node:app --host 0.0.0.0 --port 8103
     environment:
+      PORT: "8103"
       NODE_NAME: node3
       FAILURE_RATE: "0.0"
       KV_USED_MB_BASE: "3200"
       ACTIVE_REQUESTS_BASE: "1"
+      MOCK_ADMIN_TOKEN: ${MOCK_ADMIN_TOKEN:-}
+
+  rust-scorer:
+    build: ./rust_scorer
+    container_name: rust-scorer
+    restart: unless-stopped
+    environment:
+      RUST_SCORER_PORT: "9000"
+
+  router:
+    build: .
+    container_name: kv-router
+    restart: unless-stopped
     ports:
-      - "8103:8103"
+      - "${KVROUTE_BIND:-127.0.0.1}:${KVROUTE_API_PORT:-8000}:8000"
+    environment:
+      KVROUTE_NODES: node1=http://mock-node-1:8101,node2=http://mock-node-2:8102,node3=http://mock-node-3:8103
+      KVROUTE_BACKEND: mock
+      KVROUTE_RUST_SCORER_URL: http://rust-scorer:9000/score
+      KVROUTE_RUST_SCORER_ENABLED: "true"
+      KVROUTE_SIMULATION_ENABLED: ${KVROUTE_SIMULATION_ENABLED:-true}
+      KVROUTE_API_TOKEN: ${KVROUTE_API_TOKEN:-}
+      KVROUTE_ADMIN_TOKEN: ${KVROUTE_ADMIN_TOKEN:-}
+      KVROUTE_REQUIRE_AUTH: ${KVROUTE_REQUIRE_AUTH:-false}
+      # Host names the router answers to (DNS-rebinding protection). Add your
+      # domain here if you serve the UI under one.
+      KVROUTE_ALLOWED_HOSTS: ${KVROUTE_ALLOWED_HOSTS:-localhost,127.0.0.1,::1}
+      # nginx in the frontend container forwards the real client address
+      KVROUTE_TRUSTED_PROXIES: frontend
+      MOCK_ADMIN_TOKEN: ${MOCK_ADMIN_TOKEN:-}
+      KVROUTE_DB_PATH: /data/kvroute.db
+      KVROUTE_SELF_URL: http://127.0.0.1:8000
+      KVROUTE_SERVE_FRONTEND: "false"
+    volumes:
+      - kvroute-data:/data
+    depends_on:
+      mock-node-1: { condition: service_healthy }
+      mock-node-2: { condition: service_healthy }
+      mock-node-3: { condition: service_healthy }
+      rust-scorer: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  frontend:
+    build: ./frontend
+    container_name: kvroute-ui
+    restart: unless-stopped
+    ports:
+      - "${KVROUTE_BIND:-127.0.0.1}:${KVROUTE_UI_PORT:-8080}:80"
+    environment:
+      ROUTER_UPSTREAM: router:8000
+    depends_on:
+      router: { condition: service_healthy }
+
+volumes:
+  kvroute-data:

@@ -3,9 +3,15 @@ nodes:
   - "http://localhost:8102"
   - "http://localhost:8103"
 
+backend:
+  # Backend used for nodes listed as plain URLs: mock | vllm.
+  # A node can also be a mapping: {url, name, backend, model}.
+  default: mock
+  vllm_model: null
+
 polling:
-  interval_s: 5
-  stale_after_s: 10
+  interval_s: 2
+  stale_after_s: 6
   degrade_duration_s: 15
 
 timeouts:
@@ -17,14 +23,51 @@ scoring:
   beta: 0.25
   gamma: 1.0
   delta: 2.0
+  affinity: 0.5
 
 router:
+  default_strategy: kv_aware
   vllm_generate_path: "/generate"
   max_active_requests: 16
 
 rust_scorer:
   enabled: true
   url: "http://localhost:9000/score"
+  # Hard upper bound on one scoring call (connect + send + response), enforced
+  # with asyncio.wait_for on top of the HTTP client timeout.
+  timeout_s: 2.0
+  # Circuit breaker: after `failure_threshold` consecutive failures the router
+  # skips Rust for `cooldown_s`, then tries one call again (half-open).
+  failure_threshold: 3
+  cooldown_s: 10.0
+  # What to do when Rust is enabled but unavailable:
+  #   python -> score the request in Python (same formula), recorded per request
+  #   reject -> fail the request with 503
+  on_failure: python
+
+simulation:
+  # Failure-injection controls (mock backend only).
+  enabled: true
+
+security:
+  # Tokens come from KVROUTE_API_TOKEN / KVROUTE_ADMIN_TOKEN (or *_FILE); never put them here
+  # in a committed file. With neither set the router runs in open local-dev mode.
+  allowed_hosts: ["localhost", "127.0.0.1", "::1"]   # KVROUTE_ALLOWED_HOSTS; "*" disables the check
+  trusted_proxies: []                                 # KVROUTE_TRUSTED_PROXIES
+  require_auth: false                                 # KVROUTE_REQUIRE_AUTH
+  auth_failure_limit: 20          # failed auth attempts per client ...
+  auth_failure_window_s: 60       # ... per window, then 429
+  max_body_bytes: 1048576
+  max_inflight_generate: 256      # concurrent /generate before 429
+  ws_ticket_ttl_s: 30
+
+storage:
+  db_path: kvroute.db
+
+benchmark:
+  router_url: "http://127.0.0.1:8000"
+  max_requests: 500
+  max_concurrency: 32
 
 uncertainty_estimator:
   type: heuristic

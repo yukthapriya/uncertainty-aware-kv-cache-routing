@@ -1,0 +1,102 @@
+@import '@fontsource-variable/inter';
+@import '@fontsource-variable/jetbrains-mono';
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, SFMono-Regular, monospace;
+
+  /* surfaces */
+  --color-ink-950: #070a13;
+  --color-ink-900: #0a0e1a;
+  --color-ink-850: #0d1220;
+  --color-ink-800: #0f1424;
+  --color-ink-750: #131a2d;
+  --color-ink-700: #182036;
+  --color-line: #1d2740;
+  --color-line-strong: #2a3657;
+
+  /* text */
+  --color-fg: #e6e9f2;
+  --color-fg-muted: #9aa3b8;
+  --color-fg-subtle: #6b7591;
+
+  /* accents */
+  --color-violet: #8b7cf6;
+  --color-violet-soft: #a99ef9;
+  --color-cyan: #22d3ee;
+
+  /* categorical (validated on #0f1424, dark mode) */
+  --color-cat-1: #8b7cf6;
+  --color-cat-2: #0ea5c6;
+  --color-cat-3: #d48806;
+  --color-cat-4: #e0559a;
+
+  /* status (reserved, always paired with icon + label) */
+  --color-ok: #34d399;
+  --color-warn: #fbbf24;
+  --color-serious: #fb923c;
+  --color-crit: #f43f5e;
+}
+
+:root {
+  color-scheme: dark;
+  background: var(--color-ink-900);
+  color: var(--color-fg);
+  font-family: var(--font-sans);
+  font-feature-settings: 'cv11', 'ss01';
+  -webkit-font-smoothing: antialiased;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background:
+    radial-gradient(1200px 600px at 85% -10%, rgb(139 124 246 / 0.06), transparent 60%),
+    radial-gradient(900px 500px at -10% 110%, rgb(34 211 238 / 0.04), transparent 60%),
+    var(--color-ink-900);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: #1f2944;
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@keyframes shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+.flow-line {
+  stroke-dasharray: 4 8;
+  animation: flow 1.2s linear infinite;
+}
+
+input[type='range'] {
+  accent-color: var(--color-violet);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flow-line {
+    animation: none;
+  }
+}
